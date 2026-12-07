@@ -115,8 +115,10 @@ async def test_same_message_distinct_edit_revisions_survive_pending_dedupe(nativ
         await captured_receive(session, edit(11))
         await session.restart()
         await receive(session, edit(11))
-        await receive(session, edit(12))
-        await receive(session, edit(13))
+        # The fake receiver unpacks concurrent packets in an executor. Establish
+        # admission order before asserting that custody preserves both revisions.
+        await captured_receive(session, edit(12))
+        await captured_receive(session, edit(13))
         await asyncio.sleep(0.03)
     finally:
         c._update_state_lock.release()

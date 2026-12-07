@@ -3,10 +3,19 @@
 This fork of [Kurigram](https://github.com/kurigram-org/kurigram) is used by UserBot
 and related Telegram services. The Python import remains `pyrogram`.
 
-Python **3.10 or newer** is required. Candidate package version `2.2.26.post8` integrates
-maintained upstream `main` through Telegram Layer 232 with this fork's
+Python **3.10 or newer** is required. Package version `2.2.28.post1` integrates
+maintained upstream `main` through Telegram Layer 236 with this fork's
 compatibility and runtime fixes. The package version alone does not prove that
 an artifact has been published or deployed.
+
+## Changes from 2.2.26.post16
+
+- Keep the fork's update admission, peer cache, reconnect custody, and deduplication.
+- Retain the album sender's existing reply arguments and business upload context.
+- Keep standalone optional vectors empty-as-absent while validating shared TL flag
+  groups and serializing every payload when their bit is set.
+- Adopt upstream download prefetch and RPC clock recovery without relaxing scoped
+  publication attempts or returning an unready session from startup.
 
 ## Changes from 2.2.26.post7
 
@@ -57,10 +66,11 @@ coming from older package versions.
 
 ## Installation and upgrades
 
-Production consumers must use an approved immutable commit archive or wheel with
-its checksum and dependency set. The `dev.zip` URL changes whenever `dev` is
-pushed and must not serve as a production release or rollback reference. PyPI's
-`kurigram` distribution is the upstream project and does not identify this fork.
+UserBot installs this fork from `https://github.com/Kenzo02/h/archive/dev.zip`.
+Use an isolated local candidate wheel for pre-release verification; its checksum
+identifies the tested artifact without changing the production install URL. Retain
+the previous wheel for rollback. PyPI's `kurigram` distribution is the upstream
+project and does not identify this fork.
 
 Before upgrading from `2.2.25.post1`, check these consumer contracts:
 
@@ -78,8 +88,7 @@ Before upgrading from `2.2.25.post1`, check these consumer contracts:
 - Upload errors now propagate to the caller. Dependency declarations use minimum
   versions instead of maximum versions, so record the resolved dependency set.
 
-Deploy consumer code that works with both package versions before changing the
-package pin. Verify the exact interpreter, imported package and running process,
+Verify the exact interpreter, imported package and running process,
 then exercise a bounded canary before expanding the rollout. Retain the previous
 consumer revision, package artifact and dependency set for rollback.
 
@@ -90,6 +99,6 @@ The upstream `uv` workflow is retained: `make sync`, `make api`, `make test-unit
 `make test-floor` and `make test-ceil`. Live integration tests require separate
 credentials and authorization; they are not part of the offline unit checks.
 
-Upstream documentation is available at [docs.kurigram.icu](https://docs.kurigram.icu).
+Upstream documentation is available at [docs.kurigram.dev](https://docs.kurigram.dev).
 Fork-specific compatibility must also be checked against the retained tests and
 the exact consumer release under review.

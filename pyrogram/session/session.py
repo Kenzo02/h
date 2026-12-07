@@ -1,20 +1,22 @@
-#  Pyrogram - Telegram MTProto API Client Library for Python
+#  Kurigram - Telegram MTProto API Client Library for Python
+#
 #  Copyright (C) 2017-present Dan <https://github.com/delivrance>
+#  Copyright (C) 2024-present KurimuzonAkuma <https://github.com/KurimuzonAkuma>
 #
-#  This file is part of Pyrogram.
+#  This file is part of Kurigram.
 #
-#  Pyrogram is free software: you can redistribute it and/or modify
+#  Kurigram is free software: you can redistribute it and/or modify
 #  it under the terms of the GNU Lesser General Public License as published
 #  by the Free Software Foundation, either version 3 of the License, or
 #  (at your option) any later version.
 #
-#  Pyrogram is distributed in the hope that it will be useful,
+#  Kurigram is distributed in the hope that it will be useful,
 #  but WITHOUT ANY WARRANTY; without even the implied warranty of
-#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 #  GNU Lesser General Public License for more details.
 #
 #  You should have received a copy of the GNU Lesser General Public License
-#  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
+#  along with Kurigram. If not, see <https://www.gnu.org/licenses/>.
 
 from __future__ import annotations as _annotations
 
@@ -778,6 +780,16 @@ class Session:
         if self._restart_requested:
             raise ConnectionError("Session restart requested during startup")
 
+    async def _send_startup_query(self, query: TLObject) -> None:
+        try:
+            await self.send(query, timeout=self.START_TIMEOUT)
+        except BadMsgNotification as error:
+            if error.code not in BadMsgNotification.RESENDABLE_CODES or self._must_stay_stopped:
+                raise
+            self._check_receiver()
+            self._log_lifecycle("handshake-retry", 2, error)
+            await self.send(query, timeout=self.START_TIMEOUT)
+
     async def _start(self):
         if self._state in (SessionState.STARTED, SessionState.STARTING):
             log.debug("Session already started")
@@ -834,7 +846,7 @@ class Session:
                     await self._stop()
                     return
 
-                await self.send(raw.functions.Ping(ping_id=0), timeout=self.START_TIMEOUT)
+                await self._send_startup_query(raw.functions.Ping(ping_id=0))
 
                 init_connection_params = self.client.init_connection_params
                 proxy_address = client_proxy_address(self.client.proxy)
@@ -849,7 +861,7 @@ class Session:
                     init_connection_params = utils.obj_to_jsonvalue(init_connection_params)
 
                 if not self.is_cdn:
-                    await self.send(
+                    await self._send_startup_query(
                         raw.functions.InvokeWithLayer(
                             layer=layer,
                             query=raw.functions.InitConnection(
@@ -865,7 +877,6 @@ class Session:
                                 proxy=client_proxy,
                             ),
                         ),
-                        timeout=self.START_TIMEOUT,
                     )
 
                 self._check_receiver()
@@ -1221,11 +1232,16 @@ class Session:
                     self.pending_acks.add(msg.msg_id)
                 continue
 
-            # Preserve initial clock synchronization and recovery from bad client time
-            # before applying the time window. Known duplicates cannot reach this path.
-            if msg.seq_no == 0:
+            # Correct the clock before applying the time window, including for clock
+            # notifications with nonzero sequence numbers. Duplicates cannot reach here.
+            clock_is_off = (
+                isinstance(msg.body, raw.types.BadMsgNotification)
+                and msg.body.error_code in BadMsgNotification.CLOCK_CODES
+            )
+            if msg.seq_no == 0 or clock_is_off:
                 self.client._set_server_time(msg.msg_id)
-
+            if clock_is_off:
+                self.msg_factory.reset_message_identity()
             try:
                 if len(self.stored_msg_ids) > Session.STORED_MSG_IDS_MAX_SIZE:
                     del self.stored_msg_ids[: Session.STORED_MSG_IDS_MAX_SIZE // 2]
@@ -1389,7 +1405,7 @@ class Session:
             # Only logged: the current salt still has a minute of life, and a
             #  `BadServerSalt` recovers the session anyway. `send` reports an answer
             #  that never came as `TimeoutError`, which is an `OSError`.
-            except (OSError, RPCError) as e:
+            except (OSError, RPCError, BadMsgNotification) as e:
                 log.info("Could not get future salts - %s - %s", e.__class__.__name__, e)
 
         log.info("PingTask stopped")
@@ -1468,7 +1484,6 @@ class Session:
 
         try:
             log.debug("Sent: %s", message)
-
             payload = await asyncio.get_running_loop().run_in_executor(
                 self.connection.protocol.crypto_executor,
                 mtproto.pack,
@@ -1541,9 +1556,7 @@ class Session:
                 RPCError.raise_it(result, type(data))
 
             if isinstance(result, raw.types.BadMsgNotification):
-                log.warning(
-                    "%s: %s", BadMsgNotification.__name__, BadMsgNotification(result.error_code)
-                )
+                raise BadMsgNotification(result.error_code)
 
             # `handle_packet` has already taken the new salt, so this only re-sends.
             if isinstance(result, raw.types.BadServerSalt):
@@ -1626,8 +1639,13 @@ class Session:
         #  no attribute 'protocol'`, naming neither the session nor the query.
         except asyncio.TimeoutError as e:
             raise SessionNotReady(self, query_name) from e
-
         for attempt in range(1, retries + 1):
+            # A failed send can wake up while restart() is still reconnecting.
+            try:
+                await asyncio.wait_for(self.is_started.wait(), self.WAIT_TIMEOUT)
+            except asyncio.TimeoutError as e:
+                raise SessionNotReady(self, query_name) from e
+
             try:
                 if scoped_publication and policy is not None:
                     policy.attempted = True
@@ -1649,6 +1667,17 @@ class Session:
                 )
 
                 await asyncio.sleep(amount)
+            except BadMsgNotification as e:
+                if scoped_publication or e.code not in BadMsgNotification.RESENDABLE_CODES:
+                    raise
+
+                log.warning(
+                    '[%s] Resending "%s" (attempt %s) due to: %s',
+                    self.client.name,
+                    query_name,
+                    attempt,
+                    e,
+                )
             except (OSError, InternalServerError, ServiceUnavailable) as e:
                 if isinstance(e, PermissionError) and (
                     isinstance(

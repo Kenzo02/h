@@ -1,24 +1,27 @@
-#  Pyrogram - Telegram MTProto API Client Library for Python
+#  Kurigram - Telegram MTProto API Client Library for Python
+#
 #  Copyright (C) 2017-present Dan <https://github.com/delivrance>
+#  Copyright (C) 2024-present KurimuzonAkuma <https://github.com/KurimuzonAkuma>
 #
-#  This file is part of Pyrogram.
+#  This file is part of Kurigram.
 #
-#  Pyrogram is free software: you can redistribute it and/or modify
+#  Kurigram is free software: you can redistribute it and/or modify
 #  it under the terms of the GNU Lesser General Public License as published
 #  by the Free Software Foundation, either version 3 of the License, or
 #  (at your option) any later version.
 #
-#  Pyrogram is distributed in the hope that it will be useful,
+#  Kurigram is distributed in the hope that it will be useful,
 #  but WITHOUT ANY WARRANTY; without even the implied warranty of
-#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 #  GNU Lesser General Public License for more details.
 #
 #  You should have received a copy of the GNU Lesser General Public License
-#  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
+#  along with Kurigram. If not, see <https://www.gnu.org/licenses/>.
 
 from __future__ import annotations as _annotations
 
 import asyncio
+import time
 from hashlib import sha1, sha256
 from io import BytesIO
 from os import urandom
@@ -28,6 +31,7 @@ import pytest
 
 import pyrogram
 from pyrogram import raw
+from pyrogram.errors import BadMsgNotification
 from pyrogram.crypto import aes, mtproto
 from pyrogram.raw.core import FutureSalt, FutureSalts, Long, Message, MsgContainer, TLObject
 from pyrogram.session.session import Result, Session, SessionState
@@ -56,6 +60,16 @@ _SALT_LEFT: Final[int] = 30
 #  https://core.telegram.org/mtproto/service_messages_about_messages#notice-of-ignored-error-message
 _INCORRECT_SERVER_SALT: Final[int] = 48
 
+# `bad_msg_notification` error codes: `msg_id` too low or too high and `msg_seqno` too
+#  low or too high, which a re-send with a new identity recovers, and "incorrect two
+#  lower order `msg_id` bits", a client bug no re-send can fix.
+#  https://core.telegram.org/mtproto/service_messages_about_messages#notice-of-ignored-error-message
+_MSG_ID_TOO_LOW: Final[int] = 16
+_MSG_ID_TOO_HIGH: Final[int] = 17
+_MSG_ID_NOT_DIVISIBLE_BY_FOUR: Final[int] = 18
+_MSG_SEQNO_TOO_LOW: Final[int] = 32
+_MSG_SEQNO_TOO_HIGH: Final[int] = 33
+
 # Long enough that a `stop()` which does not wait would have returned several times
 #  over, short enough to keep the suite quick.
 _NOT_DONE_TIMEOUT: Final[float] = 0.1
@@ -78,6 +92,9 @@ class StubConnection:
         self.sent: list[bytes] = []
         self.protocol = StubProtocol()
 
+    async def connect(self) -> None:
+        pass
+
     async def send(self, payload: bytes) -> None:
         self.sent.append(payload)
 
@@ -90,6 +107,31 @@ class StubConnection:
 
     async def close(self) -> None:
         self.closed.set()
+
+
+class AnsweringConnection(StubConnection):
+    """Answers every awaited request with the next of `answers`, as the server would"""
+
+    def __init__(self, *, session: Session, answers: list[TLObject]) -> None:
+        super().__init__()
+
+        self._session = session
+        self._answers = answers
+
+    async def send(self, payload: bytes) -> None:
+        await super().send(payload)
+
+        for result in self._session.results.values():
+            result.value = self._answers.pop(0)
+            result.event.set()
+
+
+def _bad_msg_notification(*, error_code: int) -> raw.types.BadMsgNotification:
+    return raw.types.BadMsgNotification(
+        bad_msg_id=0,
+        bad_msg_seqno=0,
+        error_code=error_code,
+    )
 
 
 def _session() -> Session:
@@ -431,6 +473,20 @@ async def test_stop_fails_the_request_still_waiting_for_its_answer() -> None:
     assert session.results == {}
 
 
+async def test_a_cancelled_request_leaves_no_waiter_behind() -> None:
+    session = _started_session()
+
+    sending = asyncio.ensure_future(session.send(raw.functions.Ping(ping_id=0)))
+
+    while not session.results:
+        await asyncio.sleep(0)
+
+    sending.cancel()
+    await asyncio.gather(sending, return_exceptions=True)
+
+    assert session.results == {}
+
+
 async def test_a_restart_keeps_the_acks_the_session_still_owes() -> None:
     session = _started_session()
 
@@ -674,15 +730,15 @@ async def test_matched_bad_msg_code16_recovers_clock_with_stored_history(
         )
 
     monkeypatch.setattr(session.connection, "send", answer)
-    result = await session.send(raw.functions.Ping(ping_id=0), timeout=0.1)
+    with pytest.raises(BadMsgNotification) as rejected:
+        await session.send(raw.functions.Ping(ping_id=0), timeout=0.1)
 
-    assert isinstance(result, raw.types.BadMsgNotification)
-    assert result.error_code == 16
+    assert rejected.value.code == 16
     assert session.client._server_time_offset == 0
     assert server_id in session.stored_msg_ids
     assert session.ignore_count == 0
     assert session.results == {}
-    assert await session.msg_factory.allocate_message_identity() > result.bad_msg_id
+    assert await session.msg_factory.allocate_message_identity() > server_id - 2**32
 
 
 async def test_fresh_seq0_bootstraps_clock_without_history(
@@ -1150,3 +1206,232 @@ async def test_start_handshake_accepts_fresh_pong_after_replayed_container_items
         assert session.ignore_count == 0
     finally:
         await session.stop()
+
+
+async def test_a_bad_msg_notification_answer_is_raised_not_returned() -> None:
+    session = _started_session()
+    session.connection = AnsweringConnection(
+        session=session,
+        answers=[_bad_msg_notification(error_code=_MSG_ID_TOO_LOW)],
+    )
+
+    # Returned, it reached callers as their result: `_update_future_salts()` read
+    #  `.salts` off it and the `AttributeError` killed the ping task.
+    with pytest.raises(BadMsgNotification) as raised:
+        await session.send(raw.functions.Ping(ping_id=0))
+
+    assert raised.value.code == _MSG_ID_TOO_LOW
+
+
+@pytest.mark.parametrize(
+    "error_code",
+    [
+        pytest.param(_MSG_ID_TOO_LOW, id="msg-id-too-low"),
+        pytest.param(_MSG_ID_TOO_HIGH, id="msg-id-too-high"),
+        pytest.param(_MSG_SEQNO_TOO_LOW, id="msg-seqno-too-low"),
+        pytest.param(_MSG_SEQNO_TOO_HIGH, id="msg-seqno-too-high"),
+    ],
+)
+async def test_invoke_resends_a_request_the_server_rejected_for_its_identity(
+    error_code: int,
+) -> None:
+    session = _started_session()
+    pong = raw.types.Pong(
+        msg_id=0,
+        ping_id=0,
+    )
+    session.connection = AnsweringConnection(
+        session=session,
+        answers=[_bad_msg_notification(error_code=error_code), pong],
+    )
+
+    result = await session.invoke(
+        raw.functions.Ping(ping_id=0),
+        retry_delay=0,
+    )
+
+    assert result == pong
+
+
+async def test_invoke_waits_for_the_session_to_reconnect_before_retrying(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _started_session()
+    waiting_for_reconnect = asyncio.Event()
+    wait_until_started = session.is_started.wait
+    sent = 0
+    pong = raw.types.Pong(msg_id=0, ping_id=0)
+
+    async def send(query, *, timeout):
+        nonlocal sent
+        assert session.is_started.is_set()
+        sent += 1
+        if sent == 1:
+            session.is_started.clear()
+            raise TimeoutError("Session stopped before an answer arrived")
+        return pong
+
+    async def wait():
+        if not session.is_started.is_set():
+            waiting_for_reconnect.set()
+        await wait_until_started()
+
+    monkeypatch.setattr(session.is_started, "wait", wait)
+    monkeypatch.setattr(session, "send", send)
+    request = asyncio.create_task(session.invoke(raw.functions.Ping(ping_id=0), retry_delay=0))
+    try:
+        await asyncio.wait_for(waiting_for_reconnect.wait(), timeout=1)
+        assert not request.done()
+        session.is_started.set()
+        assert await asyncio.wait_for(request, timeout=1) == pong
+    finally:
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+
+    assert sent == 2
+
+
+async def test_invoke_raises_a_bad_msg_notification_no_resend_can_fix() -> None:
+    session = _started_session()
+    connection = AnsweringConnection(
+        session=session,
+        answers=[_bad_msg_notification(error_code=_MSG_ID_NOT_DIVISIBLE_BY_FOUR)],
+    )
+    session.connection = connection
+
+    with pytest.raises(BadMsgNotification):
+        await session.invoke(
+            raw.functions.Ping(ping_id=0),
+            retry_delay=0,
+        )
+
+    assert len(connection.sent) == 1
+
+
+def _start_answered_with(*, session: Session, error_code: int) -> AnsweringConnection:
+    """Make `start()` connect to a server that answers its `Ping` with this notification"""
+    connection = AnsweringConnection(
+        session=session,
+        answers=[
+            _bad_msg_notification(error_code=error_code),
+            raw.types.Pong(msg_id=0, ping_id=0),
+            raw.types.Pong(msg_id=0, ping_id=0),
+        ],
+    )
+    connection.packets = []
+    session.client.connection_factory = lambda **_: connection
+
+    return connection
+
+
+async def test_start_retries_rejected_handshake_before_reporting_ready(monkeypatch) -> None:
+    session = _session()
+    connection = _start_answered_with(
+        session=session,
+        error_code=_MSG_ID_TOO_LOW,
+    )
+
+    async def api_id():
+        return 1
+
+    monkeypatch.setattr(session.client.storage, "api_id", api_id)
+    try:
+        await session.start()
+        assert session.state is SessionState.STARTED
+        assert session.is_started.is_set()
+        assert len(connection.sent) == 3
+        assert session.restart_task is None
+    finally:
+        await session.stop()
+
+
+async def test_start_answered_with_a_bad_msg_notification_no_resend_can_fix_stops() -> None:
+    session = _session()
+    connection = _start_answered_with(
+        session=session,
+        error_code=_MSG_ID_NOT_DIVISIBLE_BY_FOUR,
+    )
+
+    with pytest.raises(BadMsgNotification):
+        await session.start()
+
+    assert session.state is SessionState.STOPPED
+    assert len(connection.sent) == 1
+    assert connection.closed.is_set()
+
+
+@pytest.mark.parametrize(
+    ("error_code", "clock_offset"),
+    [
+        pytest.param(_MSG_ID_TOO_LOW, -_SALT_LIFETIME, id="clock-behind"),
+        pytest.param(_MSG_ID_TOO_HIGH, _SALT_LIFETIME, id="clock-ahead"),
+    ],
+)
+async def test_a_clock_bad_msg_notification_syncs_the_time_after_the_first_message(
+    *,
+    error_code: int,
+    clock_offset: int,
+) -> None:
+    session = _started_session()
+    packet = await _server_packet(
+        session=session,
+        body=_bad_msg_notification(error_code=error_code),
+    )
+
+    # A clock this far off is what makes the server answer this code.
+    session.client._server_time_offset = clock_offset
+
+    await session.handle_packet(packet)
+
+    assert abs(session.client._server_time_offset) < _SALT_LEFT
+
+
+async def test_the_resend_after_a_msg_id_too_high_follows_the_corrected_clock() -> None:
+    session = _started_session()
+    packet = await _server_packet(
+        session=session,
+        body=_bad_msg_notification(error_code=_MSG_ID_TOO_HIGH),
+    )
+
+    session.client._server_time_offset = _SALT_LIFETIME
+    await session.msg_factory.allocate_message_identity()
+
+    await session.handle_packet(packet)
+
+    resent_msg_id = await session.msg_factory.allocate_message_identity()
+
+    # Was 1800 seconds ahead: the factory went on from the rejected `msg_id`.
+    assert resent_msg_id / 2**32 - time.time() < _SALT_LEFT
+
+
+async def test_the_ping_task_outlives_a_bad_msg_notification_for_its_future_salts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Above zero: at zero `asyncio.wait_for` cancels `Event.wait()` before it runs and
+    #  raises `TimeoutError` on a set event too, so the worker never sees the stop below.
+    #  https://github.com/python/cpython/blob/ebf955df7a89ed0c7968f79faec1de49f61ed7cb/Lib/asyncio/tasks.py#L475-L485
+    monkeypatch.setattr(Session, "PING_INTERVAL", _SHORT_STOP_TIMEOUT / 10)
+
+    session = _started_session()
+    attempts: int = 0
+    retried = asyncio.Event()
+
+    async def update_future_salts() -> None:
+        nonlocal attempts
+
+        attempts += 1
+
+        if attempts > 1:
+            retried.set()
+
+        raise BadMsgNotification(_MSG_ID_TOO_LOW)
+
+    session._update_future_salts = update_future_salts
+    ping_task = asyncio.create_task(session.ping_worker())
+
+    await asyncio.wait_for(retried.wait(), _NOT_DONE_TIMEOUT)
+
+    assert not ping_task.done()
+
+    session.ping_task_event.set()
+    await ping_task

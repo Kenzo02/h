@@ -183,10 +183,10 @@ async def ingest_peer_response(
             return
 
     # Invalidate first; a full peer bundled with the change is already fresh.
-    await client.fetch_peers(getattr(response, "users", []))
+    await client.fetch_peers(getattr(response, "users", None) or [])
     if not scope.check("users"):
         return
-    await client.fetch_peers(getattr(response, "chats", []))
+    await client.fetch_peers(getattr(response, "chats", None) or [])
     if not scope.check("chats"):
         return
     peers = response if isinstance(response, (list, tuple)) else [response]
