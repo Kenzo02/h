@@ -21,6 +21,7 @@
 from __future__ import annotations as _annotations
 
 import base64
+from collections import OrderedDict
 import logging
 import sqlite3
 import struct
@@ -142,6 +143,8 @@ class SQLiteStorage(Storage):
     VERSION = 7
     USERNAME_TTL = 8 * 60 * 60
     FILE_EXTENSION = ".session"
+    PEER_CACHE_MAX_SIZE = 50000
+    PEER_SYNC_REFRESH_SECONDS = USERNAME_TTL // 4
 
     def __init__(
         self,
@@ -154,6 +157,10 @@ class SQLiteStorage(Storage):
     ):
         self.name = name
         self._conn: sqlite3.Connection | None = None
+        # Bounded in-memory peer cache: peer_id -> (access_hash, type, phone_number, synced_at)
+        self._peer_cache: OrderedDict[int, tuple[int, str, str | None, float | None]] = (
+            OrderedDict()
+        )
 
         self.session_string = session_string
         self.in_memory = in_memory
@@ -179,6 +186,21 @@ class SQLiteStorage(Storage):
     @conn.setter
     def conn(self, value: sqlite3.Connection | None) -> None:
         self._conn = value
+        self._peer_cache.clear()
+
+    def _cache_peer(
+        self,
+        peer_id: int,
+        access_hash: int,
+        peer_type: str,
+        phone_number: str | None,
+        synced_at: float | None,
+    ) -> None:
+        cache = self._peer_cache
+        cache[peer_id] = (access_hash, peer_type, phone_number, synced_at)
+        cache.move_to_end(peer_id)
+        if len(cache) > self.PEER_CACHE_MAX_SIZE:
+            cache.popitem(last=False)
 
     async def update(self):
         version = await self.version()
@@ -239,6 +261,7 @@ class SQLiteStorage(Storage):
             )
 
     async def open(self):
+        self._peer_cache.clear()
         if self.in_memory:
             self.conn = sqlite3.connect(":memory:", timeout=1, check_same_thread=False)
             await self.create()
@@ -301,6 +324,7 @@ class SQLiteStorage(Storage):
 
         if self.use_wal:
             self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
         else:
             self.conn.execute("PRAGMA journal_mode=DELETE")
 
@@ -318,16 +342,57 @@ class SQLiteStorage(Storage):
         self.conn.commit()
 
     async def close(self):
+        self._peer_cache.clear()
         self.conn.close()
 
     async def delete(self):
+        self._peer_cache.clear()
         if not self.in_memory:
             Path(self.database).unlink()
 
     async def update_peers(self, peers: Iterable[tuple[int, int, str, str | None]]):
-        self.conn.executemany(
-            "REPLACE INTO peers (id, access_hash, type, phone_number) VALUES (?, ?, ?, ?)", peers
-        )
+        # Keep the last entry per peer_id so duplicate IDs in one batch never
+        # skip a reverting final value against a stale cache snapshot.
+        latest_by_id: dict[int, tuple[int, int, str, str | None]] = {}
+        for peer in peers:
+            latest_by_id[peer[0]] = peer
+        if not latest_by_id:
+            return
+
+        now = time.monotonic()
+        cache = self._peer_cache
+        refresh_window = self.PEER_SYNC_REFRESH_SECONDS
+        to_write: list[tuple[int, int, str, str | None]] = []
+
+        for peer_id, peer in latest_by_id.items():
+            _, access_hash, peer_type, phone_number = peer
+            cached = cache.get(peer_id)
+            if (
+                cached is not None
+                and cached[3] is not None
+                and cached[0] == access_hash
+                and cached[1] == peer_type
+                and cached[2] == phone_number
+                and (now - cached[3]) < refresh_window
+            ):
+                cache.move_to_end(peer_id)
+                continue
+            to_write.append(peer)
+
+        if not to_write:
+            return
+
+        try:
+            self.conn.executemany(
+                "REPLACE INTO peers (id, access_hash, type, phone_number) VALUES (?, ?, ?, ?)",
+                to_write,
+            )
+        except BaseException:
+            for peer in to_write:
+                cache.pop(peer[0], None)
+            raise
+        for peer_id, access_hash, peer_type, phone_number in to_write:
+            self._cache_peer(peer_id, access_hash, peer_type, phone_number, now)
 
     async def update_usernames(self, usernames: Iterable[tuple[int, list[str | None]]]):
         usernames = list(usernames)
@@ -343,14 +408,29 @@ class SQLiteStorage(Storage):
             ids,
         )
 
-        self.conn.executemany(
-            "REPLACE INTO usernames (id, username) VALUES (?, ?)",
-            [
-                (id_, username)
-                for id_, names in usernames
-                for username in names
-                if username is not None
-            ],
+        rows = [
+            (id_, username)
+            for id_, names in usernames
+            for username in names
+            if username is not None
+        ]
+        if rows:
+            claimed_names = list({username for _, username in rows})
+            name_placeholders = ", ".join("?" for _ in claimed_names)
+            self.conn.execute(
+                f"DELETE FROM usernames WHERE username IN ({name_placeholders})",
+                claimed_names,
+            )
+            self.conn.executemany(
+                "REPLACE INTO usernames (id, username) VALUES (?, ?)",
+                rows,
+            )
+        # Keep peers.last_update_on fresh when usernames are reassigned even if
+        # update_peers skipped a redundant write on unchanged (id, hash, type, phone).
+        self.conn.execute(
+            f"UPDATE peers SET last_update_on = CAST(STRFTIME('%s', 'now') AS INTEGER) "
+            f"WHERE id IN ({placeholders})",
+            ids,
         )
 
     async def get_update_states(self, ids: int | Iterable[int] | None = None):
@@ -404,14 +484,20 @@ class SQLiteStorage(Storage):
         )
 
     async def get_peer_by_id(self, peer_id: int):
+        cached = self._peer_cache.get(peer_id)
+        if cached is not None:
+            self._peer_cache.move_to_end(peer_id)
+            return get_input_peer(peer_id, cached[0], cached[1])
+
         r = self.conn.execute(
-            "SELECT id, access_hash, type FROM peers WHERE id = ?", (peer_id,)
+            "SELECT id, access_hash, type, phone_number FROM peers WHERE id = ?", (peer_id,)
         ).fetchone()
 
         if r is None:
             raise KeyError(f"ID not found: {peer_id}")
 
-        return get_input_peer(*r)
+        self._cache_peer(r[0], r[1], r[2], r[3], None)
+        return get_input_peer(r[0], r[1], r[2])
 
     async def get_peer_by_username(self, username: str):
         r = self.conn.execute(

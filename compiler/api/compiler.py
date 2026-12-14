@@ -422,6 +422,19 @@ def start(format: bool = False):
                 f"            " + references
             )
 
+        member_qualnames = "{" + ", ".join(f'"types.{c}"' for c in constructors) + "}"
+        union_spec_items = []
+        for c in constructors:
+            c_ns, c_name = c.split(".") if "." in c else ("", c)
+            c_mod = "UpdatesT" if c_name == "Updates" else c_name
+            c_path = (
+                f"pyrogram.raw.types.{c_ns}.{snake(c_mod)}"
+                if c_ns
+                else f"pyrogram.raw.types.{snake(c_mod)}"
+            )
+            union_spec_items.append(f'("{c_path}", "{c_name}")')
+        union_type_specs = ", ".join(union_spec_items) + ("," if len(union_spec_items) == 1 else "")
+
         with open(dir_path / f"{snake(module)}.py", "w", encoding="utf-8") as f:
             f.write(
                 type_tmpl.format(
@@ -431,6 +444,8 @@ def start(format: bool = False):
                     name=type,
                     qualname=qualtype,
                     types=" | ".join([f"raw.types.{c}" for c in constructors]),
+                    member_qualnames=member_qualnames,
+                    union_type_specs=union_type_specs,
                     doc_name=snake(type).replace("_", "-"),
                 )
             )
@@ -723,79 +738,97 @@ def start(format: bool = False):
 
         d[c.namespace].append(c.name)
 
-    for namespace, types in namespaces_to_types.items():
-        with open(
-            DESTINATION_PATH / "base" / namespace / "__init__.py", "w", encoding="utf-8"
-        ) as f:
+    def write_lazy_init(
+        init_path: Path,
+        entries: list[str],
+        submodules: list[str],
+    ) -> None:
+        with open(init_path, "w", encoding="utf-8") as f:
             f.write(f"{notice}\n\n")
             f.write(f"{WARNING}\n\n")
+            f.write("from importlib import import_module as _import_module\n")
+            f.write("from typing import TYPE_CHECKING\n\n")
+            f.write("if TYPE_CHECKING:\n")
+            for t in entries:
+                module = "UpdatesT" if t == "Updates" else t
+                f.write(f"    from .{snake(module)} import {t}\n")
+            if submodules:
+                f.write(f"    from . import {', '.join(submodules)}\n")
+            if not entries and not submodules:
+                f.write("    pass\n")
+            f.write("\n_LAZY_ATTRS: dict[str, str] = {\n")
+            for t in entries:
+                module = "UpdatesT" if t == "Updates" else t
+                f.write(f'    "{t}": ".{snake(module)}",\n')
+            f.write("}\n")
+            if submodules:
+                sub_repr = ", ".join(f'"{s}"' for s in submodules)
+                f.write(f"_LAZY_SUBMODULES: frozenset[str] = frozenset({{{sub_repr}}})\n")
+            else:
+                f.write("_LAZY_SUBMODULES: frozenset[str] = frozenset()\n")
+            f.write("__all__ = [*_LAZY_ATTRS, *_LAZY_SUBMODULES]\n\n\n")
+            f.write("def __getattr__(name: str):\n")
+            f.write("    mod_name = _LAZY_ATTRS.get(name)\n")
+            f.write("    if mod_name is not None:\n")
+            f.write("        value = getattr(_import_module(mod_name, __name__), name)\n")
+            f.write("        globals()[name] = value\n")
+            f.write("        return value\n")
+            f.write("    if name in _LAZY_SUBMODULES:\n")
+            f.write('        value = _import_module(f".{name}", __name__)\n')
+            f.write("        globals()[name] = value\n")
+            f.write("        return value\n")
+            f.write('    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")\n\n\n')
+            f.write("def __dir__() -> list[str]:\n")
+            f.write("    return sorted(set(globals()) | set(_LAZY_ATTRS) | _LAZY_SUBMODULES)\n")
 
-            for t in types:
-                module = t
-
-                if module == "Updates":
-                    module = "UpdatesT"
-
-                f.write(f"from .{snake(module)} import {t}\n")
-
-            if not namespace:
-                f.write(f"from . import {', '.join(filter(bool, namespaces_to_types))}")
+    for namespace, types in namespaces_to_types.items():
+        write_lazy_init(
+            DESTINATION_PATH / "base" / namespace / "__init__.py",
+            types,
+            list(filter(bool, namespaces_to_types)) if not namespace else [],
+        )
 
     for namespace, types in namespaces_to_constructors.items():
-        with open(
-            DESTINATION_PATH / "types" / namespace / "__init__.py", "w", encoding="utf-8"
-        ) as f:
-            f.write(f"{notice}\n\n")
-            f.write(f"{WARNING}\n\n")
-
-            for t in types:
-                module = t
-
-                if module == "Updates":
-                    module = "UpdatesT"
-
-                f.write(f"from .{snake(module)} import {t}\n")
-
-            if not namespace:
-                f.write(f"from . import {', '.join(filter(bool, namespaces_to_constructors))}\n")
+        write_lazy_init(
+            DESTINATION_PATH / "types" / namespace / "__init__.py",
+            types,
+            list(filter(bool, namespaces_to_constructors)) if not namespace else [],
+        )
 
     for namespace, types in namespaces_to_functions.items():
-        with open(
-            DESTINATION_PATH / "functions" / namespace / "__init__.py", "w", encoding="utf-8"
-        ) as f:
-            f.write(f"{notice}\n\n")
-            f.write(f"{WARNING}\n\n")
-
-            for t in types:
-                module = t
-
-                if module == "Updates":
-                    module = "UpdatesT"
-
-                f.write(f"from .{snake(module)} import {t}\n")
-
-            if not namespace:
-                f.write(f"from . import {', '.join(filter(bool, namespaces_to_functions))}")
+        write_lazy_init(
+            DESTINATION_PATH / "functions" / namespace / "__init__.py",
+            types,
+            list(filter(bool, namespaces_to_functions)) if not namespace else [],
+        )
 
     with open(DESTINATION_PATH / "all.py", "w", encoding="utf-8") as f:
         f.write(notice + "\n\n")
         f.write(WARNING + "\n\n")
+        f.write("from pyrogram.raw.core.lazy_objects import LazyObjectsDict\n\n")
         f.write(f"layer = {layer}\n\n")
-        f.write("objects = {")
+        f.write("_OBJECT_SPECS = {")
 
         for c in combinators:
-            f.write(f'\n    {c.id}: "pyrogram.raw.{c.section}.{c.qualname}",')
+            mod_name = "UpdatesT" if c.name == "Updates" else c.name
+            mod_path = (
+                f"pyrogram.raw.{c.section}.{c.namespace}.{snake(mod_name)}"
+                if c.namespace
+                else f"pyrogram.raw.{c.section}.{snake(mod_name)}"
+            )
+            f.write(f'\n    {c.id}: ("{mod_path}", "{c.name}"),')
 
-        f.write('\n    0xbc799737: "pyrogram.raw.core.BoolFalse",')
-        f.write('\n    0x997275b5: "pyrogram.raw.core.BoolTrue",')
-        f.write('\n    0x1cb5c415: "pyrogram.raw.core.Vector",')
-        f.write('\n    0x73f1f8dc: "pyrogram.raw.core.MsgContainer",')
-        f.write('\n    0xae500895: "pyrogram.raw.core.FutureSalts",')
-        f.write('\n    0x0949d9dc: "pyrogram.raw.core.FutureSalt",')
-        f.write('\n    0x3072cfa1: "pyrogram.raw.core.GzipPacked",')
-        f.write('\n    0x5bb8e511: "pyrogram.raw.core.Message",')
+        f.write('\n    0xbc799737: ("pyrogram.raw.core", "BoolFalse"),')
+        f.write('\n    0x997275b5: ("pyrogram.raw.core", "BoolTrue"),')
+        f.write('\n    0x1cb5c415: ("pyrogram.raw.core", "Vector"),')
+        f.write('\n    0x73f1f8dc: ("pyrogram.raw.core", "MsgContainer"),')
+        f.write('\n    0xae500895: ("pyrogram.raw.core", "FutureSalts"),')
+        f.write('\n    0x0949d9dc: ("pyrogram.raw.core", "FutureSalt"),')
+        f.write('\n    0x3072cfa1: ("pyrogram.raw.core", "GzipPacked"),')
+        f.write('\n    0x5bb8e511: ("pyrogram.raw.core", "Message"),')
 
-        f.write("\n}\n")
+        f.write("\n}\n\n")
+        f.write("objects = LazyObjectsDict(_OBJECT_SPECS)\n")
 
 
 if "__main__" == __name__:

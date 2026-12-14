@@ -4,11 +4,12 @@
 
 from typing import TYPE_CHECKING
 
-from pyrogram import raw
 from pyrogram.raw.core import BaseTypeMeta
 
 
 if TYPE_CHECKING:
+    from pyrogram import raw
+
     {name} = {types}
 else:
     # noinspection PyRedeclaration
@@ -17,7 +18,8 @@ else:
         """
 
         QUALNAME = "pyrogram.raw.base.{qualname}"
-        __union_types__ = {types}
+        _member_qualnames = frozenset({member_qualnames})
+        _union_type_specs = ({union_type_specs})
 
         def __init__(self):
             raise TypeError("Base types can only be used for type checking purposes: "

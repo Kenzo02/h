@@ -70,3 +70,65 @@ def test_ton_exports_are_additive_and_do_not_change_client_defaults():
     assert types.TonConnectRequest
     assert raw.all.layer == 236
     assert raw.types.MessageEntityTonAddress(offset=0, length=1).write()
+
+
+def test_lazy_base_type_checks_and_thread_safe_objects_lookup():
+    import concurrent.futures
+
+    upd = raw.types.UpdateUserStatus(
+        user_id=1, status=raw.types.UserStatusOffline(was_online=1)
+    )
+    assert isinstance(upd, raw.base.Update)
+    assert not isinstance(upd, raw.base.Message)
+    assert issubclass(raw.types.UpdateUserStatus, raw.base.Update)
+
+    # Single-constructor base type works with isinstance/issubclass too.
+    rule = raw.types.AccessPointRule(
+        phone_prefix_rules="1", dc_id=2, ips=[]
+    )
+    assert isinstance(rule, raw.base.AccessPointRule)
+
+    # Subclass of a TL constructor still matches its base type.
+    class CustomUpdate(raw.types.UpdateUserStatus):
+        pass
+
+    assert isinstance(
+        CustomUpdate(user_id=2, status=raw.types.UserStatusOffline(was_online=2)),
+        raw.base.Update,
+    )
+
+    # Counterexample: a non-TLObject spoofing QUALNAME must never match raw.base.Update.
+    class Spoof:
+        QUALNAME = "types.UpdateUserStatus"
+
+    assert not isinstance(Spoof(), raw.base.Update)
+    assert not issubclass(Spoof, raw.base.Update)
+
+    # Counterexample: subclassing raw.base.Update inherits member checks without KeyError.
+    class SubBaseUpdate(raw.base.Update):
+        pass
+
+    assert isinstance(upd, SubBaseUpdate)
+    assert issubclass(raw.types.UpdateUserStatus, SubBaseUpdate)
+
+    # LazyObjectsDict dict-protocol compatibility (==, |, setdefault).
+    from pyrogram.raw.core.lazy_objects import LazyObjectsDict
+
+    lazy = LazyObjectsDict({raw.types.UpdateUserStatus.ID: ("pyrogram.raw.types.update_user_status", "UpdateUserStatus")})
+    assert lazy != {}
+    assert lazy == {raw.types.UpdateUserStatus.ID: raw.types.UpdateUserStatus}
+    lazy2 = LazyObjectsDict({raw.types.UpdateUserStatus.ID: ("pyrogram.raw.types.update_user_status", "UpdateUserStatus")})
+    assert lazy2.setdefault(raw.types.UpdateUserStatus.ID, None) is raw.types.UpdateUserStatus
+    assert (lazy2 | {1: "x"})[raw.types.UpdateUserStatus.ID] is raw.types.UpdateUserStatus
+
+    # Concurrent lookup on lazy raw.all.objects resolves identical classes across threads.
+    target_ids = [raw.types.UpdateUserStatus.ID, raw.types.MessageEntityTonAddress.ID]
+
+    def fetch(cid: int):
+        return raw.all.objects[cid]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(fetch, cid) for cid in target_ids * 16]
+        results = [f.result() for f in futs]
+    assert all(r is raw.types.UpdateUserStatus for r in results[::2])
+    assert all(r is raw.types.MessageEntityTonAddress for r in results[1::2])

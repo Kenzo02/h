@@ -93,3 +93,54 @@ def test_conn_raises_before_open() -> None:
 
     with pytest.raises(RuntimeError):
         _ = storage.conn
+
+
+@pytest.mark.asyncio
+async def test_update_peers_skips_redundant_writes_and_keeps_same_batch_revert() -> None:
+    storage = SQLiteStorage("test", Path(), in_memory=True)
+    await storage.open()
+    try:
+        await storage.update_peers([(100, 111, "user", None)])
+        assert (await storage.get_peer_by_id(100)).access_hash == 111
+
+        # Counterexample: same peer_id updated twice in one batch where the final
+        # entry reverts to the previously cached hash must still persist cleanly.
+        await storage.update_peers([(100, 222, "user", None), (100, 111, "user", None)])
+        row = storage.conn.execute(
+            "SELECT access_hash FROM peers WHERE id = ?", (100,)
+        ).fetchone()
+        assert row == (111,)
+
+        await storage.update_peers([(100, 333, "user", None)])
+        assert (await storage.get_peer_by_id(100)).access_hash == 333
+        row = storage.conn.execute(
+            "SELECT access_hash FROM peers WHERE id = ?", (100,)
+        ).fetchone()
+        assert row == (333,)
+
+        # Counterexample (P1): username transferred from peer 202 to previously cached
+        # peer 101 must resolve to peer 101 even when peer 101's tuple was unchanged.
+        import time as _time
+
+        now_ts = int(_time.time())
+        await storage.update_peers([(101, 1001, "user", None), (202, 2002, "user", None)])
+        storage.conn.execute(
+            "INSERT OR REPLACE INTO peers (id, access_hash, type, phone_number, last_update_on) VALUES (?, ?, ?, ?, ?)",
+            (101, 1001, "user", None, now_ts - 120),
+        )
+        storage.conn.execute(
+            "INSERT OR REPLACE INTO peers (id, access_hash, type, phone_number, last_update_on) VALUES (?, ?, ?, ?, ?)",
+            (202, 2002, "user", None, now_ts - 60),
+        )
+        await storage.update_usernames([(202, ["shared_handle"])])
+        storage.conn.execute(
+            "INSERT OR REPLACE INTO peers (id, access_hash, type, phone_number, last_update_on) VALUES (?, ?, ?, ?, ?)",
+            (202, 2002, "user", None, now_ts - 60),
+        )
+        # Peer 101 acquires @shared_handle with unchanged peer tuple (cache hit on update_peers)
+        await storage.update_peers([(101, 1001, "user", None)])
+        await storage.update_usernames([(101, ["shared_handle"])])
+        resolved = await storage.get_peer_by_username("shared_handle")
+        assert resolved.user_id == 101
+    finally:
+        await storage.close()

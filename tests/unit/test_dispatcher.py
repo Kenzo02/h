@@ -521,3 +521,65 @@ def test_handlers_registered_from_two_threads_at_once_all_survive(client: Client
     registered = sum(len(handlers) for handlers in client.dispatcher.groups.values())
 
     assert registered == _HANDLERS_PER_THREAD * _REGISTERING_THREADS
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_skips_parsing_unhandled_update_types_and_preserves_custom_parsers(
+    client: Client,
+) -> None:
+    parser_calls = 0
+
+    async def fail_if_parsed(*_args):
+        nonlocal parser_calls
+        parser_calls += 1
+        return None, type(None)
+
+    client.add_handler(MessageHandler(greet), group=0)
+    dispatcher = client.dispatcher
+    dispatcher.update_parsers[raw.types.UpdateUserStatus] = fail_if_parsed
+    dispatcher._accepting_updates = True
+    dispatcher.enqueue(
+        raw.types.UpdateUserStatus(
+            user_id=77,
+            status=raw.types.UserStatusOffline(was_online=1),
+        ),
+        users={},
+        chats={},
+    )
+    dispatcher.updates_queue.put_nowait(None)
+    await dispatcher.handler_worker()
+    assert parser_calls == 0
+
+    # Counterexample: custom external parser types added directly to update_parsers still run.
+    custom_called = 0
+
+    async def custom_parser(*_args):
+        nonlocal custom_called
+        custom_called += 1
+        return "parsed", MessageHandler
+
+    dispatcher.update_parsers[str] = custom_parser
+    dispatcher.enqueue("custom_fixture", users={}, chats={})  # type: ignore[arg-type]
+    dispatcher.updates_queue.put_nowait(None)
+    await dispatcher.handler_worker()
+    assert custom_called == 1
+
+    # Counterexample: direct in-place groups[0].append(...) still rebuilds the handler index.
+    raw_called = 0
+
+    async def on_raw(*_args):
+        nonlocal raw_called
+        raw_called += 1
+
+    dispatcher.groups[0].append(RawUpdateHandler(on_raw))
+    dispatcher.enqueue(
+        raw.types.UpdateUserStatus(
+            user_id=78,
+            status=raw.types.UserStatusOffline(was_online=2),
+        ),
+        users={},
+        chats={},
+    )
+    dispatcher.updates_queue.put_nowait(None)
+    await dispatcher.handler_worker()
+    assert raw_called == 1

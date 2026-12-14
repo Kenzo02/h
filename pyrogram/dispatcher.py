@@ -393,6 +393,72 @@ class Dispatcher:
         self.update_parsers = {
             key: value for key_tuple, value in self.update_parsers.items() for key in key_tuple
         }
+        self._update_handler_types: dict[type, type] = {
+            key: handler_cls
+            for key_tuple, handler_cls in (
+                (Dispatcher.NEW_MESSAGE_UPDATES, MessageHandler),
+                (Dispatcher.EDIT_MESSAGE_UPDATES, EditedMessageHandler),
+                (Dispatcher.DELETE_MESSAGES_UPDATES, DeletedMessagesHandler),
+                (Dispatcher.CALLBACK_QUERY_UPDATES, CallbackQueryHandler),
+                (Dispatcher.USER_STATUS_UPDATES, UserStatusHandler),
+                (Dispatcher.BOT_INLINE_QUERY_UPDATES, InlineQueryHandler),
+                (Dispatcher.WIDGET_QUERY_UPDATES, WidgetQueryHandler),
+                (Dispatcher.SHARED_WIDGET_QUERY_UPDATES, SharedWidgetQueryHandler),
+                (Dispatcher.POLL_UPDATES, PollHandler),
+                (Dispatcher.CHOSEN_INLINE_RESULT_UPDATES, ChosenInlineResultHandler),
+                (Dispatcher.CHAT_MEMBER_UPDATES, ChatMemberUpdatedHandler),
+                (Dispatcher.CHAT_JOIN_REQUEST_UPDATES, ChatJoinRequestHandler),
+                (Dispatcher.NEW_STORY_UPDATES, StoryHandler),
+                (Dispatcher.PRE_CHECKOUT_QUERY_UPDATES, PreCheckoutQueryHandler),
+                (Dispatcher.SHIPPING_QUERY_UPDATES, ShippingQueryHandler),
+                (Dispatcher.MESSAGE_REACTION_UPDATES, MessageReactionHandler),
+                (Dispatcher.MESSAGE_REACTION_COUNT_UPDATES, MessageReactionCountHandler),
+                (Dispatcher.CHAT_BOOST_UPDATES, ChatBoostHandler),
+                (Dispatcher.PURCHASED_PAID_MEDIA_UPDATES, PurchasedPaidMediaHandler),
+                (Dispatcher.BUSINESS_CONNECTION_UPDATES, BusinessConnectionHandler),
+                (Dispatcher.NEW_BUSINESS_MESSAGE_UPDATES, BusinessMessageHandler),
+                (Dispatcher.EDITED_BUSINESS_MESSAGE_UPDATES, EditedBusinessMessageHandler),
+                (Dispatcher.DELETED_BUSINESS_MESSAGES_UPDATES, DeletedBusinessMessagesHandler),
+                (Dispatcher.MANAGED_BOT_UPDATES, ManagedBotUpdatedHandler),
+                (Dispatcher.GUEST_MESSAGE_UPDATES, GuestMessageHandler),
+                (Dispatcher.USER_TYPING_UPDATES, StoppedMessageGenerationHandler),
+            )
+            for key in key_tuple
+        }
+        self._active_parsed_updates: frozenset[type] = frozenset()
+        self._has_raw_handler: bool = False
+        self._handler_index_groups: dict[int, list[Handler[Any]]] | None = None
+        self._handler_index_sig: tuple[tuple[int, int], ...] = ()
+
+    @staticmethod
+    def _groups_signature(groups: dict[int, list[Handler[Any]]]) -> tuple[tuple[int, int], ...]:
+        return tuple((g, len(hs)) for g, hs in groups.items())
+
+    def _rebuild_handler_index(self, groups: dict[int, list[Handler[Any]]]) -> tuple[frozenset[type], bool]:
+        """Compute which raw update types actually have a registered parsed handler."""
+        registered_types: set[type] = set()
+        has_raw = False
+        for handlers in groups.values():
+            for handler in handlers:
+                if isinstance(handler, ErrorHandler):
+                    continue
+                if isinstance(handler, RawUpdateHandler):
+                    has_raw = True
+                    continue
+                registered_types.add(type(handler))
+        if not registered_types:
+            active = frozenset()
+        else:
+            active = frozenset(
+                update_cls
+                for update_cls, target_handler_cls in self._update_handler_types.items()
+                if any(issubclass(reg_cls, target_handler_cls) or issubclass(target_handler_cls, reg_cls) for reg_cls in registered_types)
+            )
+        self._active_parsed_updates = active
+        self._has_raw_handler = has_raw
+        self._handler_index_groups = groups
+        self._handler_index_sig = self._groups_signature(groups)
+        return active, has_raw
 
     # Rebuilds the queue for the loop about to run it. Why, on
     #  `Client._rebuild_loop_bound_state`.
@@ -463,6 +529,7 @@ class Dispatcher:
             if clear_handlers:
                 with self._groups_lock:
                     self.groups = {}
+                    self._rebuild_handler_index(self.groups)
 
             log.info("Stopped %s HandlerTasks", self.client.workers)
 
@@ -492,6 +559,7 @@ class Dispatcher:
             groups.setdefault(group, []).append(handler)
 
             self.groups = dict(sorted(groups.items()))
+            self._rebuild_handler_index(self.groups)
 
     def remove_handler(self, handler: Handler[Any], group: int) -> None:
         with self._groups_lock:
@@ -505,6 +573,7 @@ class Dispatcher:
                 del groups[group]
 
             self.groups = groups
+            self._rebuild_handler_index(self.groups)
 
     def _copy_groups(self) -> dict[int, list[Handler[Any]]]:
         """A copy the registration methods edit, so a dispatching worker keeps the old one."""
@@ -518,18 +587,35 @@ class Dispatcher:
                 break
 
             try:
+                groups = self.groups
+                if not groups:
+                    continue
+                if (
+                    self._handler_index_groups is not groups
+                    or self._groups_signature(groups) != self._handler_index_sig
+                ):
+                    active_parsed, has_raw = self._rebuild_handler_index(groups)
+                else:
+                    active_parsed = self._active_parsed_updates
+                    has_raw = self._has_raw_handler
+
                 update, users, chats = packet
-                parser = (
-                    None
-                    if isinstance(packet, _RawOnlyPacket)
-                    else self.update_parsers.get(type(update), None)
-                )
+                update_cls = type(update)
+                if isinstance(packet, _RawOnlyPacket):
+                    parser = None
+                elif update_cls in active_parsed or update_cls not in self._update_handler_types:
+                    parser = self.update_parsers.get(update_cls, None)
+                else:
+                    parser = None
+
+                if parser is None and not has_raw:
+                    continue
 
                 parsed_update, handler_type = (
                     await parser(update, users, chats) if parser is not None else (None, type(None))
                 )
 
-                for group in self.groups.values():
+                for group in groups.values():
                     for handler in group:
                         if isinstance(handler, ErrorHandler):
                             continue
