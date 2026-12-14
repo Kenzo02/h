@@ -884,3 +884,36 @@ async def test_failed_owned_close_does_not_allow_another_upload_attempt(three_pa
     assert fallback.stops == 1
     assert source.stops == 0
     assert client.fallback_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_small_file_upload_workers_pipelines_parts_and_preserves_md5() -> None:
+    payload = b"".join(bytes([65 + i]) * _PART_SIZE for i in range(4)) + b"tail"
+    fp = TrackedFile(payload)
+    in_flight = 0
+    peak_in_flight = 0
+    gate = asyncio.Event()
+
+    class PipelinedMedia(Media):
+        async def invoke(self, query, **kwargs):
+            nonlocal in_flight, peak_in_flight
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            if peak_in_flight >= 4:
+                gate.set()
+            try:
+                await asyncio.wait_for(gate.wait(), timeout=0.5)
+                self.saved_parts.append(query.file_part)
+                return True
+            finally:
+                in_flight -= 1
+
+    media = PipelinedMedia()
+    client = uploader(media)
+    client.small_file_upload_workers = 4
+    result = await client.save_file(fp)
+    import hashlib
+
+    assert peak_in_flight == 4
+    assert sorted(media.saved_parts) == [0, 1, 2, 3, 4]
+    assert result.md5_checksum == hashlib.md5(payload).hexdigest()

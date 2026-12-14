@@ -130,3 +130,24 @@ def test_connection_keeps_the_requested_transport_without_a_padded_secret() -> N
     )
 
     assert connection.protocol_factory is TCPFull
+
+
+@pytest.mark.asyncio
+async def test_tcp_close_shuts_down_crypto_executor_and_recv_reassembles_chunks() -> None:
+    import asyncio
+    from pyrogram.connection.transport.tcp.tcp import TCP
+
+    tcp = TCP(ipv6=False, proxy=None)
+    reader = asyncio.StreamReader()
+    payload = b"A" * 65536 + b"B" * 65536 + b"C" * 123
+    for i in range(0, len(payload), 4096):
+        reader.feed_data(payload[i : i + 4096])
+    tcp.reader = reader
+
+    received = await tcp._recv_from_socket(len(payload))
+    assert received == payload
+
+    await tcp.close()
+    assert tcp.crypto_executor._shutdown is False
+    tcp.shutdown_executor()
+    assert tcp.crypto_executor._shutdown is True

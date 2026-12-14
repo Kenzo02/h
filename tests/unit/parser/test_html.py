@@ -18,6 +18,8 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Kurigram. If not, see <https://www.gnu.org/licenses/>.
 
+import pytest
+
 import pyrogram
 from pyrogram.parser.html import HTML
 
@@ -248,3 +250,22 @@ def test_html_unparse_no_entities():
     entities = []
 
     assert HTML.unparse(text=text, entities=entities) == expected
+
+
+@pytest.mark.asyncio
+async def test_html_parse_and_get_first_url_preserve_edge_tags_and_avoid_quadratic_whitespace() -> None:
+    import time
+    from pyrogram.utils.text import get_first_url, strip_edge_tag_whitespace
+
+    assert strip_edge_tag_whitespace("  <b>  hi  </b>  ") == "<b>hi</b>"
+    assert strip_edge_tag_whitespace("  <b><i>hi</i></b>  ") == "<b><i>hi</i></b>"
+    assert get_first_url("  <b>visit https://example.com/a?b=1 now </b> ") == "https://example.com/a?b=1"
+    assert get_first_url("no links here") is None
+
+    adversarial = "a" + (" " * 4000) + "b"
+    start = time.perf_counter()
+    assert get_first_url(adversarial) is None
+    parsed = await HTML(None).parse(adversarial)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    assert parsed["message"] == adversarial
+    assert elapsed_ms < 50

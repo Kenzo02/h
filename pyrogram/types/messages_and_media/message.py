@@ -1856,9 +1856,10 @@ class Message(Object, Update):
                 media_type = enums.MessageMediaType.UNSUPPORTED
                 media = None
 
+        webpage_url = getattr(getattr(media, "webpage", None), "url", None)
         link_preview_options = types.LinkPreviewOptions._parse(
             media,
-            getattr(getattr(media, "webpage", None), "url", utils.get_first_url(message.message)),
+            webpage_url if webpage_url is not None else utils.get_first_url(message.message),
             message.invert_media,
         )
 

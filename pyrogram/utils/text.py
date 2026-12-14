@@ -100,12 +100,29 @@ def split_text(text: str, max_length: int = 4096) -> list[str]:
     return chunks
 
 
+_LEADING_TAG_WS_RE = re.compile(r"^\s*(<[\w<>=\s\"]*>)\s*")
+_TRAILING_TAG_RE = re.compile(r"(</[\w</>]*>)$")
+_FIRST_URL_RE = re.compile(
+    r"(https?):\/\/([\w_-]+(?:(?:\.[\w_-]+)+))([\w.,@?^=%&:\/~+#-]*[\w@?^=%&\/~+#-])"
+)
+
+
+def strip_edge_tag_whitespace(text: str) -> str:
+    if not text:
+        return text
+    if text[0] == "<" or text[0].isspace():
+        text = _LEADING_TAG_WS_RE.sub(r"\1", text)
+    stripped_right = text.rstrip()
+    if stripped_right.endswith(">"):
+        match = _TRAILING_TAG_RE.search(stripped_right)
+        if match:
+            text = stripped_right[: match.start()].rstrip() + match.group(1)
+    return text
+
+
 def get_first_url(text):
-    text = re.sub(r"^\s*(<[\w<>=\s\"]*>)\s*", r"\1", text)
-    text = re.sub(r"\s*(</[\w</>]*>)\s*$", r"\1", text)
-
-    matches = re.findall(
-        r"(https?):\/\/([\w_-]+(?:(?:\.[\w_-]+)+))([\w.,@?^=%&:\/~+#-]*[\w@?^=%&\/~+#-])", text
-    )
-
-    return f"{matches[0][0]}://{matches[0][1]}{matches[0][2]}" if matches else None
+    if not text or "http" not in text:
+        return None
+    text = strip_edge_tag_whitespace(text)
+    match = _FIRST_URL_RE.search(text)
+    return f"{match.group(1)}://{match.group(2)}{match.group(3)}" if match else None

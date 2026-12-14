@@ -59,7 +59,13 @@ from .peers import (
     get_peer_type,
     get_raw_peer_id,
 )
-from .text import get_first_url, parse_text_entities, parse_text_with_entities, split_text
+from .text import (
+    get_first_url,
+    parse_text_entities,
+    parse_text_with_entities,
+    split_text,
+    strip_edge_tag_whitespace,
+)
 
 __all__ = [
     "Cache",
@@ -107,6 +113,7 @@ __all__ = [
     "require_parsed",
     "sha256",
     "split_text",
+    "strip_edge_tag_whitespace",
     "timestamp_to_datetime",
     "to_nano",
     "unpack_inline_message_id",

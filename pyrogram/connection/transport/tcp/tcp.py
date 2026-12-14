@@ -27,6 +27,7 @@ import logging
 import os
 import socket
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from typing import ClassVar, Final, NamedTuple
 
@@ -198,6 +199,9 @@ class TCP:
         self.crypto_executor = ThreadPoolExecutor(
             max_workers=self.crypto_executor_workers, thread_name_prefix="CryptoWorker"
         )
+        self._executor_finalizer = weakref.finalize(
+            self, self._shutdown_executor_ref, self.crypto_executor
+        )
 
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
@@ -314,6 +318,7 @@ class TCP:
     @staticmethod
     def _enable_keepalive(sock: socket.socket) -> None:
         try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
             if hasattr(socket, "TCP_KEEPIDLE"):
@@ -535,6 +540,16 @@ class TCP:
         ) as e:  # Re-raise as TimeoutError. asyncio.TimeoutError is deprecated in 3.11
             raise TimeoutError("Connection timed out") from e
 
+    @staticmethod
+    def _shutdown_executor_ref(executor: object) -> None:
+        if isinstance(executor, ThreadPoolExecutor):
+            executor.shutdown(wait=False)
+
+    def shutdown_executor(self) -> None:
+        """Release the transport's crypto thread pool after pending session tasks drain."""
+        self._executor_finalizer.detach()
+        self._shutdown_executor_ref(self.crypto_executor)
+
     async def close(self) -> None:
         async with self.lock:
             if self._web_carrier is not None:
@@ -577,9 +592,16 @@ class TCP:
                 log.debug("Marker event received, proceeding with send")
 
             if self._encrypt is not None:
-                data = await asyncio.get_running_loop().run_in_executor(
-                    self.crypto_executor, aes.ctr256_encrypt, data, *self._encrypt
-                )
+                if (
+                    aes._crypto_backend is not None
+                    and len(data) <= 65536
+                    and isinstance(self.crypto_executor, ThreadPoolExecutor)
+                ):
+                    data = aes.ctr256_encrypt(data, *self._encrypt)
+                else:
+                    data = await asyncio.get_running_loop().run_in_executor(
+                        self.crypto_executor, aes.ctr256_encrypt, data, *self._encrypt
+                    )
 
             log.debug("Sending %d bytes", len(data))
             try:
@@ -608,47 +630,87 @@ class TCP:
             data = await self._recv_from_socket(length)
 
         if data is not None and self._decrypt is not None:
-            data = await asyncio.get_running_loop().run_in_executor(
-                self.crypto_executor, aes.ctr256_decrypt, data, *self._decrypt
-            )
+            if (
+                aes._crypto_backend is not None
+                and len(data) <= 65536
+                and isinstance(self.crypto_executor, ThreadPoolExecutor)
+            ):
+                data = aes.ctr256_decrypt(data, *self._decrypt)
+            else:
+                data = await asyncio.get_running_loop().run_in_executor(
+                    self.crypto_executor, aes.ctr256_decrypt, data, *self._decrypt
+                )
 
         return data
 
     async def _recv_from_socket(self, length: int) -> bytes | None:
-        if not self.reader:
+        reader = self.reader
+        if not reader:
             log.debug("Recv called but reader is None")
             return None
 
-        log.debug("Receiving %d bytes", length)
-        data = b""
+        if length <= 0:
+            return b""
 
-        while len(data) < length:
-            try:
-                chunk = await asyncio.wait_for(
-                    self.reader.read(length - len(data)),
-                    timeout=TCP.TIMEOUT,
-                )
-            except asyncio.TimeoutError:
-                log.debug(
-                    "Recv timed out after %ss (got %d/%d bytes)", TCP.TIMEOUT, len(data), length
-                )
+        log.debug("Receiving %d bytes", length)
+        loop = asyncio.get_running_loop()
+        timed_out = False
+        read_bytes = 0
+
+        async def _read_all() -> bytes | None:
+            nonlocal read_bytes
+            first = await reader.read(length)
+            if not first:
+                log.debug("Recv got empty chunk (connection closed?) after 0/%d bytes", length)
                 return None
-            except OSError as e:
-                log.debug("Recv OSError: %s %s", type(e).__name__, e)
-                return None
-            else:
-                if chunk:
-                    data += chunk
-                    log.debug(
-                        "Received chunk: %d bytes (%d/%d total)", len(chunk), len(data), length
-                    )
-                else:
+            read_bytes = len(first)
+            if read_bytes == length:
+                return first
+            data = bytearray(first)
+            while len(data) < length:
+                timer_box[0].cancel()
+                timer_box[0] = loop.call_later(TCP.TIMEOUT, _on_timeout)
+                chunk = await reader.read(length - len(data))
+                if not chunk:
                     log.debug(
                         "Recv got empty chunk (connection closed?) after %d/%d bytes",
                         len(data),
                         length,
                     )
                     return None
+                data.extend(chunk)
+                read_bytes = len(data)
+            return bytes(data)
 
-        log.debug("Recv complete: %d bytes", len(data))
-        return data
+        inner = loop.create_task(_read_all())
+
+        def _on_timeout() -> None:
+            nonlocal timed_out
+            timed_out = True
+            if not inner.done():
+                inner.cancel()
+
+        timer_box = [loop.call_later(TCP.TIMEOUT, _on_timeout)]
+        try:
+            result = await inner
+        except asyncio.CancelledError:
+            if timed_out:
+                log.debug(
+                    "Recv timed out after %ss (got %d/%d bytes)",
+                    TCP.TIMEOUT,
+                    read_bytes,
+                    length,
+                )
+                return None
+            if not inner.done():
+                inner.cancel()
+            raise
+        except OSError as e:
+            log.debug("Recv OSError: %s %s", type(e).__name__, e)
+            return None
+        finally:
+            timer_box[0].cancel()
+
+        if result is not None:
+            log.debug("Recv complete: %d bytes", len(result))
+        return result

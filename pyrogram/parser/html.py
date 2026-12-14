@@ -160,8 +160,7 @@ class HTML:
 
     async def parse(self, text: str) -> dict:
         # Strip whitespaces from the beginning and the end, but preserve closing tags
-        text = re.sub(r"^\s*(<[\w<>=\s\"]*>)\s*", r"\1", text)
-        text = re.sub(r"\s*(</[\w</>]*>)\s*$", r"\1", text)
+        text = pyrogram_utils.strip_edge_tag_whitespace(text)
 
         parser = Parser(self.client)
         parser.feed(utils.add_surrogates(text))

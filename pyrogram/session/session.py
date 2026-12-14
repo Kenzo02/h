@@ -25,6 +25,7 @@ import bisect
 import logging
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -37,7 +38,7 @@ from typing import TYPE_CHECKING, Any
 import pyrogram
 from pyrogram import raw, utils
 from pyrogram.connection.proxy import client_proxy_address
-from pyrogram.crypto import mtproto
+from pyrogram.crypto import aes, mtproto
 from pyrogram.errors import (
     AuthKeyDuplicated,
     BadMsgNotification,
@@ -536,6 +537,7 @@ class Session:
     RETRY_DELAY = 1
     STORED_MSG_IDS_MAX_SIZE = 1000 * 2
     CRYPTO_EXECUTOR_WORKERS = 1
+    INLINE_CRYPTO_THRESHOLD = 65536
     MAX_CONSECUTIVE_IGNORED = 30
     RESTART_RETRY_DELAY = 1
     RESTART_RETRY_MAX_DELAY = 30
@@ -613,6 +615,7 @@ class Session:
         self.recv_task: asyncio.Task | None = None
 
         self.pending_tasks: set[asyncio.Task] = set()
+        self._inflight_executor_unpacks = 0
         # Accepted update bodies have session custody, not transport custody.
         # Keep their original tasks/context/FIFO lock position across reconnect;
         # a terminal stop still discards them under the existing no-replay policy.
@@ -1094,6 +1097,13 @@ class Session:
             self.recv_task = None
 
         await drain("pending", self._wait_pending_tasks(origin))
+        if self.connection is not None:
+            if hasattr(self.connection, "shutdown_executor"):
+                self.connection.shutdown_executor()
+            else:
+                protocol = getattr(self.connection, "protocol", None)
+                if protocol is not None and hasattr(protocol, "shutdown_executor"):
+                    protocol.shutdown_executor()
         if self._reconnecting and not self._must_stay_stopped:
             # Repeated reconnects may retain the same task; this is an observation
             # count, not unique updates. No historical replay is requested.
@@ -1201,14 +1211,32 @@ class Session:
 
     async def handle_packet(self, packet):
         try:
-            data = await asyncio.get_running_loop().run_in_executor(
-                self.connection.protocol.crypto_executor,
-                mtproto.unpack,
-                BytesIO(packet),
-                self.session_id,
-                self.auth_key,
-                self.auth_key_id,
-            )
+            executor = self.connection.protocol.crypto_executor
+            if (
+                self._inflight_executor_unpacks == 0
+                and aes._crypto_backend is not None
+                and len(packet) <= self.INLINE_CRYPTO_THRESHOLD
+                and isinstance(executor, ThreadPoolExecutor)
+            ):
+                data = mtproto.unpack(
+                    BytesIO(packet),
+                    self.session_id,
+                    self.auth_key,
+                    self.auth_key_id,
+                )
+            else:
+                self._inflight_executor_unpacks += 1
+                try:
+                    data = await asyncio.get_running_loop().run_in_executor(
+                        executor,
+                        mtproto.unpack,
+                        BytesIO(packet),
+                        self.session_id,
+                        self.auth_key,
+                        self.auth_key_id,
+                    )
+                finally:
+                    self._inflight_executor_unpacks -= 1
         except ValueError as e:
             log.debug(e)
             log.info("Restarting session due to - %s - %s", e.__class__.__name__, e)
@@ -1220,10 +1248,15 @@ class Session:
         log.debug("Received: %s", data)
 
         for msg in messages:
+            stored_idx = bisect.bisect_left(self.stored_msg_ids, msg.msg_id)
+            in_stored = (
+                stored_idx < len(self.stored_msg_ids)
+                and self.stored_msg_ids[stored_idx] == msg.msg_id
+            )
             if (
                 msg.msg_id in self._update_custody.messages
                 or msg.msg_id in self.recent_msg_ids
-                or msg.msg_id in self.stored_msg_ids
+                or in_stored
             ):
                 # A known retransmission still needs an ACK, but must not replay its
                 # body, change the clock, or count towards a security restart.
@@ -1484,15 +1517,30 @@ class Session:
 
         try:
             log.debug("Sent: %s", message)
-            payload = await asyncio.get_running_loop().run_in_executor(
-                self.connection.protocol.crypto_executor,
-                mtproto.pack,
-                message,
-                self._current_salt(self.client.server_time),
-                self.session_id,
-                self.auth_key,
-                self.auth_key_id,
-            )
+            executor = self.connection.protocol.crypto_executor
+            raw_bytes = getattr(data, "bytes", None)
+            if (
+                aes._crypto_backend is not None
+                and (raw_bytes is None or len(raw_bytes) <= self.INLINE_CRYPTO_THRESHOLD)
+                and isinstance(executor, ThreadPoolExecutor)
+            ):
+                payload = mtproto.pack(
+                    message,
+                    self._current_salt(self.client.server_time),
+                    self.session_id,
+                    self.auth_key,
+                    self.auth_key_id,
+                )
+            else:
+                payload = await asyncio.get_running_loop().run_in_executor(
+                    executor,
+                    mtproto.pack,
+                    message,
+                    self._current_salt(self.client.server_time),
+                    self.session_id,
+                    self.auth_key,
+                    self.auth_key_id,
+                )
 
             ordinary = _ordinary_publication_policy.get()
             send_inner = data

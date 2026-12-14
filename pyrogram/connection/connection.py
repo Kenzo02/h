@@ -110,6 +110,7 @@ class Connection:
             except OSError as e:
                 log.warning("Unable to connect due to network issues: %s", e)
                 await self.protocol.close()
+                self.protocol.shutdown_executor()
                 await asyncio.sleep(1)
             else:
                 log.info(
@@ -127,6 +128,10 @@ class Connection:
     async def close(self) -> None:
         await self.protocol.close()
         log.info("Disconnected")
+
+    def shutdown_executor(self) -> None:
+        if self.protocol is not None and hasattr(self.protocol, "shutdown_executor"):
+            self.protocol.shutdown_executor()
 
     async def send(self, data: bytes) -> None:
         await self.protocol.send(data)

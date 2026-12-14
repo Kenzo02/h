@@ -241,7 +241,7 @@ class GetMessages:
         else:
             rpc = raw.functions.messages.GetMessages(id=ids)
 
-        r = await self.invoke(rpc, sleep_threshold=-1)
+        r = await self.invoke(rpc)
 
         messages = await utils.parse_messages(self, r, replies=replies)
 

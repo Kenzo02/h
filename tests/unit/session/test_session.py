@@ -1435,3 +1435,82 @@ async def test_the_ping_task_outlives_a_bad_msg_notification_for_its_future_salt
 
     session.ping_task_event.set()
     await ping_task
+
+
+async def test_small_packet_does_not_overtake_inflight_large_executor_packet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    session = _started_session()
+    executor = ThreadPoolExecutor(max_workers=1)
+    session.connection.protocol.crypto_executor = executor
+    try:
+        id1 = await session.msg_factory.allocate_message_identity() + 1
+        id2 = await session.msg_factory.allocate_message_identity() + 1
+        large_body = raw.types.upload.File(
+            type=raw.types.storage.FilePartial(), mtime=1, bytes=b"A" * 70000
+        )
+        small_body = raw.types.Pong(msg_id=10, ping_id=20)
+        p1 = _pack_as_server(
+            Message(large_body, id1, 0, len(large_body)),
+            session_id=session.session_id,
+            auth_key=session.auth_key,
+        )
+        p2 = _pack_as_server(
+            Message(small_body, id2, 0, len(small_body)),
+            session_id=session.session_id,
+            auth_key=session.auth_key,
+        )
+        assert len(p1) > Session.INLINE_CRYPTO_THRESHOLD
+        assert len(p2) <= Session.INLINE_CRYPTO_THRESHOLD
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_unpack = mtproto.unpack
+
+        def gated_unpack(buf, *args, **kwargs):
+            if buf.getbuffer().nbytes > Session.INLINE_CRYPTO_THRESHOLD:
+                entered.set()
+                release.wait(timeout=2)
+            return real_unpack(buf, *args, **kwargs)
+
+        monkeypatch.setattr(mtproto, "unpack", gated_unpack)
+        t1 = asyncio.create_task(session.handle_packet(p1))
+        await asyncio.to_thread(entered.wait, 2)
+        t2 = asyncio.create_task(session.handle_packet(p2))
+        await asyncio.sleep(0.02)
+        # Small packet must stay queued behind the large executor packet, not overtake it.
+        assert id2 not in session.stored_msg_ids
+        release.set()
+        await asyncio.gather(t1, t2)
+        assert session.stored_msg_ids == [id1, id2]
+    finally:
+        executor.shutdown(wait=True)
+
+
+async def test_tcp_close_does_not_strand_pending_packet_tasks_before_session_stop() -> None:
+    from pyrogram.connection.transport.tcp.tcp import TCP
+
+    session = _started_session()
+    tcp = TCP(ipv6=False, proxy=None)
+    session.connection.protocol = tcp
+    id1 = await session.msg_factory.allocate_message_identity() + 1
+    large_body = raw.types.upload.File(
+        type=raw.types.storage.FilePartial(), mtime=1, bytes=b"B" * 70000
+    )
+    pkt = _pack_as_server(
+        Message(large_body, id1, 0, len(large_body)),
+        session_id=session.session_id,
+        auth_key=session.auth_key,
+    )
+    try:
+        pending = session._create_tracked_task(session.handle_packet(pkt))
+        await tcp.close()
+        await pending
+        assert id1 in session.stored_msg_ids
+        await session._stop()
+        assert tcp.crypto_executor._shutdown is True
+    finally:
+        tcp.shutdown_executor()
