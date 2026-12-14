@@ -664,3 +664,279 @@ async def test_response_scope_is_rechecked_after_suspended_storage(
     finally:
         release.set()
         await asyncio.gather(old_call, return_exceptions=True)
+
+
+async def test_channel_hydration_does_not_block_other_channels_and_preserves_order(client):
+    channel_b = raw.types.Channel(
+        id=202,
+        min=False,
+        access_hash=44,
+        title="Channel B",
+        date=1,
+        photo=raw.types.ChatPhotoEmpty(),
+        megagroup=True,
+    )
+    await client.fetch_peers([channel_b, user(202)])
+
+    hydration_entered = asyncio.Event()
+    release_hydration = asyncio.Event()
+    original_invoke = client.session.invoke
+
+    async def gated_invoke(query, **kwargs):
+        if isinstance(query, raw.functions.updates.GetChannelDifference):
+            hydration_entered.set()
+            await release_hydration.wait()
+        return await original_invoke(query, **kwargs)
+
+    client.session.invoke = gated_invoke
+
+    def channel_b_packet(msg_id, *, seq):
+        return raw.types.Updates(
+            updates=[
+                raw.types.UpdateNewChannelMessage(
+                    message=raw.types.Message(
+                        id=msg_id,
+                        peer_id=raw.types.PeerChannel(channel_id=202),
+                        from_id=raw.types.PeerUser(user_id=202),
+                        date=10,
+                        message="b",
+                    ),
+                    pts=2000 + msg_id,
+                    pts_count=1,
+                )
+            ],
+            users=[user(202, minimal=True)],
+            chats=[channel_b],
+            date=10,
+            seq=seq,
+        )
+
+    ch_a_first = asyncio.create_task(client.handle_updates(packet(1)))
+    try:
+        await asyncio.wait_for(hydration_entered.wait(), timeout=1)
+
+        # Same-channel second packet must queue behind ch_a_first, while unrelated
+        # Channel B packets complete immediately without waiting for Channel A's RPC.
+        ch_a_second = asyncio.create_task(client.handle_updates(packet(2)))
+        await asyncio.gather(
+            client.handle_updates(channel_b_packet(10, seq=50)),
+            client.handle_updates(channel_b_packet(11, seq=51)),
+        )
+        assert not ch_a_first.done()
+        assert not ch_a_second.done()
+        assert [row[0].message.id for row in client.case_deliveries] == [10, 11]
+
+        release_hydration.set()
+        await asyncio.gather(ch_a_first, ch_a_second)
+
+        # Channel A preserved strict [1, 2] order and hydrated only once.
+        assert len(client.case_calls) == 1
+        assert [row[0].message.id for row in client.case_deliveries] == [10, 11, 1, 2]
+        # Common state (id=0) must not regress from seq=51 back to Channel A's seq=1/2.
+        common_states = await client.storage.get_update_states(0)
+        assert common_states[0].seq == 51
+        assert common_states[0].date == 10
+        assert not client._update_state_lock.locked()
+        assert client._active_channel_hydrations == 0
+        assert client._hydration_channel_queues == {}
+    finally:
+        release_hydration.set()
+        await asyncio.gather(ch_a_first, return_exceptions=True)
+
+
+async def test_mixed_channel_batches_do_not_deadlock_or_invert_fifo(client):
+    ch_202 = raw.types.Channel(
+        id=202,
+        min=False,
+        access_hash=44,
+        title="Channel 202",
+        date=1,
+        photo=raw.types.ChatPhotoEmpty(),
+        megagroup=True,
+    )
+    await client.fetch_peers([ch_202])
+
+    ch101_entered = asyncio.Event()
+    ch202_entered = asyncio.Event()
+    release_101 = asyncio.Event()
+    release_202 = asyncio.Event()
+
+    async def gated_invoke(query, **kwargs):
+        assert isinstance(query, raw.functions.updates.GetChannelDifference)
+        cid = query.channel.channel_id
+        if cid == 101:
+            ch101_entered.set()
+            await release_101.wait()
+            return raw.types.updates.ChannelDifference(
+                pts=query.pts + 1,
+                final=True,
+                new_messages=[],
+                other_updates=[],
+                users=[user(201)],
+                chats=[channel()],
+            )
+        ch202_entered.set()
+        await release_202.wait()
+        return raw.types.updates.ChannelDifference(
+            pts=query.pts + 1,
+            final=True,
+            new_messages=[],
+            other_updates=[],
+            users=[user(202)],
+            chats=[ch_202],
+        )
+
+    client.session.invoke = gated_invoke
+
+    def ch_update(cid, msg_id, pts, uid):
+        return raw.types.UpdateNewChannelMessage(
+            message=raw.types.Message(
+                id=msg_id,
+                peer_id=raw.types.PeerChannel(channel_id=cid),
+                from_id=raw.types.PeerUser(user_id=uid),
+                date=1,
+                message=f"m{msg_id}",
+            ),
+            pts=pts,
+            pts_count=1,
+        )
+
+    # P1 #1 counterexample: suspend 202, submit mixed(101, 202), suspend 101, submit mixed(101, 202).
+    p_202 = raw.types.Updates(
+        updates=[ch_update(202, 1, 1001, 202)],
+        users=[user(202, minimal=True)],
+        chats=[ch_202],
+        date=1,
+        seq=1,
+    )
+    p_mixed_1 = raw.types.Updates(
+        updates=[ch_update(101, 2, 1002, 201), ch_update(202, 2, 1002, 202)],
+        users=[],
+        chats=[],
+        date=2,
+        seq=2,
+    )
+    p_101 = raw.types.Updates(
+        updates=[ch_update(101, 1, 1001, 201)],
+        users=[user(201, minimal=True)],
+        chats=[channel()],
+        date=3,
+        seq=3,
+    )
+    p_mixed_2 = raw.types.Updates(
+        updates=[ch_update(101, 3, 1003, 201), ch_update(202, 3, 1003, 202)],
+        users=[],
+        chats=[],
+        date=4,
+        seq=4,
+    )
+    # P1 #2 counterexample: standalone ch-202 msg 4 after mixed batches must not overtake msg 2/3.
+    p_202_tail = raw.types.Updates(
+        updates=[ch_update(202, 4, 1004, 202)],
+        users=[],
+        chats=[],
+        date=5,
+        seq=5,
+    )
+
+    t_202 = asyncio.create_task(client.handle_updates(p_202))
+    await asyncio.wait_for(ch202_entered.wait(), timeout=1)
+    t_mixed_1 = asyncio.create_task(client.handle_updates(p_mixed_1))
+    await asyncio.sleep(0)
+    t_101 = asyncio.create_task(client.handle_updates(p_101))
+    await asyncio.sleep(0)
+    t_mixed_2 = asyncio.create_task(client.handle_updates(p_mixed_2))
+    await asyncio.sleep(0)
+    t_202_tail = asyncio.create_task(client.handle_updates(p_202_tail))
+    await asyncio.sleep(0)
+
+    release_202.set()
+    release_101.set()
+    await asyncio.wait_for(
+        asyncio.gather(t_202, t_mixed_1, t_101, t_mixed_2, t_202_tail),
+        timeout=2,
+    )
+
+    ch202_ids = [
+        row[0].message.id
+        for row in client.case_deliveries
+        if row[0].message.peer_id.channel_id == 202
+    ]
+    assert ch202_ids == [1, 2, 3, 4]
+    states_202 = await client.storage.get_update_states(-1000000000202)
+    assert states_202[0].pts == 1004
+    assert client._hydration_channel_queues == {}
+
+
+async def test_short_message_date_is_not_regressed_by_resumed_hydration(client):
+    hydration_entered = asyncio.Event()
+    release_hydration = asyncio.Event()
+    original_invoke = client.session.invoke
+
+    async def gated_invoke(query, **kwargs):
+        if isinstance(query, raw.functions.updates.GetChannelDifference):
+            hydration_entered.set()
+            await release_hydration.wait()
+            return await original_invoke(query, **kwargs)
+        return raw.types.updates.Difference(
+            new_messages=[],
+            new_encrypted_messages=[],
+            other_updates=[],
+            chats=[],
+            users=[],
+            state=raw.types.updates.State(pts=5, qts=0, date=20, seq=0, unread_count=0),
+        )
+
+    client.session.invoke = gated_invoke
+
+    full_task = asyncio.create_task(client.handle_updates(packet(1)))
+    try:
+        await asyncio.wait_for(hydration_entered.wait(), timeout=1)
+        short = raw.types.UpdateShortMessage(
+            id=99, user_id=201, message="hi", pts=5, pts_count=1, date=20
+        )
+        await client.handle_updates(short)
+        release_hydration.set()
+        await full_task
+        common = (await client.storage.get_update_states(0))[0]
+        assert common.pts == 5
+        assert common.date == 20
+        assert common.seq == 1
+    finally:
+        release_hydration.set()
+        await asyncio.gather(full_task, return_exceptions=True)
+
+
+async def test_recover_gaps_waits_for_inflight_channel_hydration(client):
+    hydration_entered = asyncio.Event()
+    release_hydration = asyncio.Event()
+    recovery_invoked = asyncio.Event()
+    original_invoke = client.session.invoke
+
+    async def gated_invoke(query, **kwargs):
+        if isinstance(query, raw.functions.updates.GetChannelDifference):
+            if query.pts == 1000:
+                hydration_entered.set()
+                await release_hydration.wait()
+                return await original_invoke(query, **kwargs)
+            recovery_invoked.set()
+            return raw.types.updates.ChannelDifferenceEmpty(pts=query.pts, final=True)
+        return raw.types.updates.DifferenceEmpty(date=2, seq=2)
+
+    client.session.invoke = gated_invoke
+
+    live_task = asyncio.create_task(client.handle_updates(packet(1)))
+    try:
+        await asyncio.wait_for(hydration_entered.wait(), timeout=1)
+        recovery_task = asyncio.create_task(client.recover_gaps())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not recovery_invoked.is_set()
+
+        release_hydration.set()
+        await asyncio.gather(live_task, recovery_task)
+        assert recovery_invoked.is_set()
+        assert not client._update_state_lock.locked()
+    finally:
+        release_hydration.set()
+        await asyncio.gather(live_task, return_exceptions=True)

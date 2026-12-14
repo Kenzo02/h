@@ -56,7 +56,8 @@ class RecoverGaps:
         Returns:
             ``tuple``: The number of recovered messages and other updates is returned.
         """
-        async with self._update_state_lock:
+        exclusive_lock = getattr(self, "_exclusive_update_state_lock", None)
+        async with exclusive_lock() if callable(exclusive_lock) else self._update_state_lock:
             return await self._recover_gaps(ids)
 
     async def _recover_gaps(

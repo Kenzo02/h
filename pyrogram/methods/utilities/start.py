@@ -95,7 +95,8 @@ class Start:
                 self.takeout_id = (await self.invoke(raw.functions.account.InitTakeoutSession())).id
                 log.info("Takeout session %s initiated", self.takeout_id)
 
-            async with self._update_state_lock:
+            exclusive_lock = getattr(self, "_exclusive_update_state_lock", None)
+            async with exclusive_lock() if callable(exclusive_lock) else self._update_state_lock:
                 state = await self.invoke(raw.functions.updates.GetState())
                 local_state = await self.storage.get_update_states(0)
 

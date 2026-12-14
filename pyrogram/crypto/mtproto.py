@@ -49,8 +49,10 @@ def pack(
     padding = urandom(-(len(data) + 12) % 16 + 12)
 
     # 88 = 88 + 0 (outgoing message)
-    msg_key_large = sha256(auth_key[88 : 88 + 32] + data + padding).digest()
-    msg_key = msg_key_large[8:24]
+    h = sha256(auth_key[88 : 88 + 32])
+    h.update(data)
+    h.update(padding)
+    msg_key = h.digest()[8:24]
     aes_key, aes_iv = kdf(auth_key, msg_key, True)
 
     return auth_key_id + msg_key + aes.ige256_encrypt(data + padding, aes_key, aes_iv)
@@ -61,7 +63,8 @@ def unpack(b: BytesIO, session_id: bytes, auth_key: bytes, auth_key_id: bytes) -
 
     msg_key = b.read(16)
     aes_key, aes_iv = kdf(auth_key, msg_key, False)
-    data = BytesIO(aes.ige256_decrypt(b.read(), aes_key, aes_iv))
+    plain = aes.ige256_decrypt(b.read(), aes_key, aes_iv)
+    data = BytesIO(plain)
     data.read(8)  # Salt
 
     # https://core.telegram.org/mtproto/security_guidelines#checking-session-id
@@ -83,19 +86,19 @@ def unpack(b: BytesIO, session_id: bytes, auth_key: bytes, auth_key_id: bytes) -
 
     # https://core.telegram.org/mtproto/security_guidelines#checking-sha256-hash-value-of-msg-key
     # 96 = 88 + 8 (incoming message)
+    h = sha256(auth_key[96 : 96 + 32])
+    h.update(plain)
     SecurityCheckMismatch.check(
-        msg_key == sha256(auth_key[96 : 96 + 32] + data.getvalue()).digest()[8:24],
+        msg_key == h.digest()[8:24],
         "msg_key == sha256(auth_key[96:96 + 32] + data.getvalue()).digest()[8:24]",
     )
 
     # https://core.telegram.org/mtproto/security_guidelines#checking-message-length
-    data.seek(
-        32
-    )  # Get to the payload, skip salt (8) + session_id (8) + msg_id (8) + seq_no (4) + length (4)
-    payload = data.read()
-    padding = payload[message.length :]
-    SecurityCheckMismatch.check(12 <= len(padding) <= 1024, "12 <= len(padding) <= 1024")
-    SecurityCheckMismatch.check(len(payload) % 4 == 0, "len(payload) % 4 == 0")
+    # Skip salt (8) + session_id (8) + msg_id (8) + seq_no (4) + length (4) = 32
+    payload_view = memoryview(plain)[32:]
+    padding_len = len(payload_view[message.length :])
+    SecurityCheckMismatch.check(12 <= padding_len <= 1024, "12 <= len(padding) <= 1024")
+    SecurityCheckMismatch.check(len(payload_view) % 4 == 0, "len(payload) % 4 == 0")
 
     # https://core.telegram.org/mtproto/security_guidelines#checking-msg-id
     SecurityCheckMismatch.check(message.msg_id % 2 != 0, "message.msg_id % 2 != 0")

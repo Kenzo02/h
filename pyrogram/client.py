@@ -32,7 +32,7 @@ import sys
 import time
 from collections import deque
 from concurrent.futures.thread import ThreadPoolExecutor
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from datetime import datetime, timedelta
 from hashlib import sha256
 from importlib import import_module
@@ -114,6 +114,43 @@ def _plugin_handlers(target: Any) -> Sequence[tuple[Handler, int]] | None:
         return None
 
     return handlers
+
+
+def _extract_update_channel_id(update: Any) -> int | None:
+    return getattr(
+        getattr(getattr(update, "message", None), "peer_id", None), "channel_id", None
+    ) or getattr(update, "channel_id", None)
+
+
+def _wake_hydration_drained_waiters(client: Any) -> None:
+    waiters = getattr(client, "_hydration_drained_waiters", None)
+    if not waiters:
+        return
+    pending = list(waiters)
+    waiters.clear()
+    for waiter in pending:
+        if not waiter.done():
+            waiter.set_result(None)
+
+
+def _release_channel_hydration_reservations(
+    client: Any,
+    channels: list[int],
+    done_future: asyncio.Future[None],
+) -> None:
+    queues = getattr(client, "_hydration_channel_queues", None)
+    if queues is not None:
+        for cid in channels:
+            q = queues.get(cid)
+            if q is not None:
+                try:
+                    q.remove(done_future)
+                except ValueError:
+                    pass
+                if not q:
+                    del queues[cid]
+    if not done_future.done():
+        done_future.set_result(None)
 
 
 class Client(Methods):
@@ -486,6 +523,13 @@ class Client(Methods):
         self._failed_upload_sessions: set[Session] = set()
         self.sessions_lock = asyncio.Lock()
         self._update_state_lock = asyncio.Lock()
+        self._active_channel_hydrations: int = 0
+        self._exclusive_update_state_waiters: int = 0
+        self._hydration_channel_queues: dict[int, deque[asyncio.Future[None]]] = {}
+        self._hydration_drained_waiters: list[asyncio.Future[None]] = []
+        self._update_state_epoch: int = 0
+        self._common_max_date: int | None = None
+        self._common_max_seq: int | None = None
 
         self.save_file_semaphore = asyncio.Semaphore(self.max_concurrent_transmissions)
         self.get_file_semaphore = asyncio.Semaphore(self.max_concurrent_transmissions)
@@ -559,6 +603,13 @@ class Client(Methods):
     def _rebuild_loop_bound_state(self) -> None:
         self.sessions_lock = asyncio.Lock()
         self._update_state_lock = asyncio.Lock()
+        self._active_channel_hydrations = 0
+        self._exclusive_update_state_waiters = 0
+        self._hydration_channel_queues = {}
+        self._hydration_drained_waiters = []
+        self._update_state_epoch = 0
+        self._common_max_date = None
+        self._common_max_seq = None
 
         self.save_file_semaphore = asyncio.Semaphore(self.max_concurrent_transmissions)
         self.get_file_semaphore = asyncio.Semaphore(self.max_concurrent_transmissions)
@@ -889,6 +940,8 @@ class Client(Methods):
         self.parse_mode = parse_mode
 
     async def fetch_peers(self, peers: Sequence[raw.base.User | raw.base.Chat]) -> bool:
+        if not peers:
+            return False
         is_min = False
         parsed_peers = []
         parsed_usernames = []
@@ -963,123 +1016,293 @@ class Client(Methods):
 
         return is_min
 
-    async def handle_updates(self, updates):
-        async with self._update_state_lock:
-            await self._handle_updates(updates)
+    @asynccontextmanager
+    async def _exclusive_update_state_lock(self):
+        """Acquire exclusive access to update_state, draining any in-flight per-channel hydrations."""
+        await self._update_state_lock.acquire()
+        held = True
+        self._exclusive_update_state_waiters = getattr(self, "_exclusive_update_state_waiters", 0) + 1
+        try:
+            while getattr(self, "_active_channel_hydrations", 0) > 0:
+                waiters = getattr(self, "_hydration_drained_waiters", None)
+                if waiters is None:
+                    waiters = []
+                    self._hydration_drained_waiters = waiters
+                waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                waiters.append(waiter)
+                self._update_state_lock.release()
+                held = False
+                try:
+                    await waiter
+                finally:
+                    if waiter in waiters:
+                        waiters.remove(waiter)
+                await self._update_state_lock.acquire()
+                held = True
+            self._common_max_date = None
+            self._common_max_seq = None
+            yield
+        finally:
+            self._exclusive_update_state_waiters = max(
+                0, getattr(self, "_exclusive_update_state_waiters", 1) - 1
+            )
+            if held:
+                self._update_state_lock.release()
 
-    async def _handle_updates(self, updates):
+    async def handle_updates(self, updates):
+        await self._update_state_lock.acquire()
+        state_lock_held = [True]
+        try:
+            await self._handle_updates(updates, _state_lock_held=state_lock_held)
+        finally:
+            if state_lock_held[0]:
+                self._update_state_lock.release()
+
+    async def _handle_updates(self, updates, *, _state_lock_held: list[bool] | None = None):
         self.last_update_time = datetime.now()
 
         if isinstance(updates, (raw.types.Updates, raw.types.UpdatesCombined)):
-            # A min constructor is not a gap. Merge an already-known full peer
-            # before deciding whether native hydration is still necessary.
-            cache = peer_cache_for(self)
-            for update in updates.updates:
-                await forget_changed_peer(cache, update)
-            update_users = await cached_update_peers(cache, updates.users)
-            update_chats = await cached_update_peers(cache, updates.chats)
-            is_min = any(
-                (
-                    await self.fetch_peers(update_users),
-                    await self.fetch_peers(update_chats),
-                )
-            )
-
-            users = {u.id: u for u in update_users}
-            chats = {c.id: c for c in update_chats}
-
-            for update in updates.updates:
-                channel_id = getattr(
-                    getattr(getattr(update, "message", None), "peer_id", None), "channel_id", None
-                ) or getattr(update, "channel_id", None)
-
-                pts = getattr(update, "pts", None)
-                qts = getattr(update, "qts", None)
-
-                update_state = None
-
-                if pts is not None or qts is not None:
-                    state_id = utils.get_channel_id(channel_id) if channel_id else 0
-
-                    update_state = UpdateState(
-                        state_id,
-                        pts,
-                        qts,
-                        None,
-                        None,
+            reserved_channels: list[int] = []
+            reservation_done: asyncio.Future[None] | None = None
+            hydration_started = False
+            epoch_at_start = getattr(self, "_update_state_epoch", 0)
+            try:
+                hydration_queues = getattr(self, "_hydration_channel_queues", None)
+                if hydration_queues and _state_lock_held is not None and _state_lock_held[0]:
+                    # Atomically reserve every channel touched by this container in arrival order
+                    # BEFORE releasing _update_state_lock. Every wait edge points strictly to an
+                    # earlier arrival (a DAG), eliminating mixed-channel deadlocks and preserving
+                    # strict per-channel FIFO order across single- and mixed-channel containers.
+                    batch_channels = sorted(
+                        {
+                            cid
+                            for upd in updates.updates
+                            if (cid := _extract_update_channel_id(upd)) is not None
+                        }
                     )
+                    if batch_channels and any(cid in hydration_queues for cid in batch_channels):
+                        predecessors: list[asyncio.Future[None]] = []
+                        seen_pred_ids: set[int] = set()
+                        reservation_done = asyncio.get_running_loop().create_future()
+                        for cid in batch_channels:
+                            q = hydration_queues.get(cid)
+                            if q is None:
+                                q = deque()
+                                hydration_queues[cid] = q
+                            elif q:
+                                pred = q[-1]
+                                if id(pred) not in seen_pred_ids:
+                                    seen_pred_ids.add(id(pred))
+                                    predecessors.append(pred)
+                            q.append(reservation_done)
+                            reserved_channels.append(cid)
 
-                if isinstance(update, raw.types.UpdateChannelTooLong):
-                    log.info(update)
+                        if predecessors:
+                            self._update_state_lock.release()
+                            _state_lock_held[0] = False
+                            await asyncio.gather(*predecessors, return_exceptions=True)
+                            await self._update_state_lock.acquire()
+                            _state_lock_held[0] = True
 
-                parse_update = should_parse_update(self, update)
-                record_ingress(self, "full" if parse_update else "raw_only")
-                if (
-                    isinstance(update, raw.types.UpdateNewChannelMessage)
-                    and is_min
-                    and parse_update
-                ):
-                    message = update.message
+                # A min constructor is not a gap. Merge an already-known full peer
+                # before deciding whether native hydration is still necessary.
+                cache = peer_cache_for(self)
+                for update in updates.updates:
+                    await forget_changed_peer(cache, update)
+                update_users = await cached_update_peers(cache, updates.users)
+                update_chats = await cached_update_peers(cache, updates.chats)
+                is_min = any(
+                    (
+                        await self.fetch_peers(update_users),
+                        await self.fetch_peers(update_chats),
+                    )
+                )
 
-                    if not isinstance(message, raw.types.MessageEmpty):
-                        record_ingress(self, "hydration_attempts")
-                        try:
-                            diff = await self.invoke(
-                                raw.functions.updates.GetChannelDifference(
-                                    channel=await self.resolve_peer(
-                                        utils.get_channel_id(channel_id)
-                                    ),
-                                    filter=raw.types.ChannelMessagesFilter(
-                                        ranges=[
-                                            raw.types.MessageRange(
-                                                min_id=update.message.id, max_id=update.message.id
-                                            )
-                                        ]
-                                    ),
-                                    pts=update.pts - update.pts_count,
-                                    limit=update.pts,
-                                    force=False,
+                users = {u.id: u for u in update_users}
+                chats = {c.id: c for c in update_chats}
+                updates_list = updates.updates
+
+                for idx, update in enumerate(updates_list):
+                    channel_id = _extract_update_channel_id(update)
+
+                    pts = getattr(update, "pts", None)
+                    qts = getattr(update, "qts", None)
+
+                    update_state = None
+
+                    if pts is not None or qts is not None:
+                        state_id = utils.get_channel_id(channel_id) if channel_id else 0
+
+                        update_state = UpdateState(
+                            state_id,
+                            pts,
+                            qts,
+                            None,
+                            None,
+                        )
+
+                    if isinstance(update, raw.types.UpdateChannelTooLong):
+                        log.info(update)
+
+                    parse_update = should_parse_update(self, update)
+                    record_ingress(self, "full" if parse_update else "raw_only")
+                    if (
+                        isinstance(update, raw.types.UpdateNewChannelMessage)
+                        and is_min
+                        and parse_update
+                    ):
+                        message = update.message
+
+                        if not isinstance(message, raw.types.MessageEmpty):
+                            record_ingress(self, "hydration_attempts")
+                            # Decouple network GetChannelDifference RPC from the global lock when
+                            # the remaining tail of this container touches only this channel and no
+                            # exclusive start()/recover_gaps() barrier is waiting.
+                            can_decouple = (
+                                channel_id is not None
+                                and _state_lock_held is not None
+                                and _state_lock_held[0]
+                                and getattr(self, "_exclusive_update_state_waiters", 0) == 0
+                                and all(
+                                    (
+                                        (tail_cid := _extract_update_channel_id(tail_upd))
+                                        == channel_id
+                                        or (
+                                            tail_cid is None
+                                            and getattr(tail_upd, "pts", None) is None
+                                            and getattr(tail_upd, "qts", None) is None
+                                        )
+                                    )
+                                    for tail_upd in updates_list[idx + 1 :]
                                 )
                             )
-                        # Failed peer hydration must not drop the current update or
-                        # the remaining batch, including its recoverable cursors.
-                        except (
-                            ChannelPrivate,
-                            PersistentTimestampOutdated,
-                            PersistentTimestampInvalid,
-                            TimeoutError,
-                        ) as error:
-                            record_ingress(self, "hydration_fallbacks")
-                            log.warning(
-                                "update_peer_hydration_failed channel_id=%s message_id=%s "
-                                "error_type=%s action=dispatch_original_update",
-                                channel_id,
-                                message.id,
-                                type(error).__name__,
-                            )
-                        else:
-                            record_ingress(self, "hydration_completed")
-                            if not isinstance(diff, raw.types.updates.ChannelDifferenceEmpty):
-                                users.update({u.id: u for u in diff.users})
-                                chats.update({c.id: c for c in diff.chats})
-                                is_min = any(
-                                    getattr(peer, "min", False)
-                                    for peer in chain(users.values(), chats.values())
-                                )
+                            if can_decouple:
+                                if hydration_queues is None:
+                                    hydration_queues = {}
+                                    self._hydration_channel_queues = hydration_queues
+                                if channel_id not in reserved_channels:
+                                    if reservation_done is None:
+                                        reservation_done = asyncio.get_running_loop().create_future()
+                                    q = hydration_queues.get(channel_id)
+                                    if q is None:
+                                        q = deque()
+                                        hydration_queues[channel_id] = q
+                                    pred = q[-1] if q else None
+                                    q.append(reservation_done)
+                                    reserved_channels.append(channel_id)
+                                    if pred is not None:
+                                        self._update_state_lock.release()
+                                        _state_lock_held[0] = False
+                                        await asyncio.gather(pred, return_exceptions=True)
+                                        await self._update_state_lock.acquire()
+                                        _state_lock_held[0] = True
+                                if not hydration_started:
+                                    self._active_channel_hydrations = (
+                                        getattr(self, "_active_channel_hydrations", 0) + 1
+                                    )
+                                    hydration_started = True
+                                self._update_state_lock.release()
+                                _state_lock_held[0] = False
 
-                if parse_update:
-                    self.dispatcher.enqueue(update, users=users, chats=chats)
+                            try:
+                                diff = await self.invoke(
+                                    raw.functions.updates.GetChannelDifference(
+                                        channel=await self.resolve_peer(
+                                            utils.get_channel_id(channel_id)
+                                        ),
+                                        filter=raw.types.ChannelMessagesFilter(
+                                            ranges=[
+                                                raw.types.MessageRange(
+                                                    min_id=update.message.id,
+                                                    max_id=update.message.id,
+                                                )
+                                            ]
+                                        ),
+                                        pts=update.pts - update.pts_count,
+                                        limit=update.pts,
+                                        force=False,
+                                    )
+                                )
+                            # Failed peer hydration must not drop the current update or
+                            # the remaining batch, including its recoverable cursors.
+                            except (
+                                ChannelPrivate,
+                                PersistentTimestampOutdated,
+                                PersistentTimestampInvalid,
+                                TimeoutError,
+                            ) as error:
+                                if can_decouple and not _state_lock_held[0]:
+                                    await self._update_state_lock.acquire()
+                                    _state_lock_held[0] = True
+                                record_ingress(self, "hydration_fallbacks")
+                                log.warning(
+                                    "update_peer_hydration_failed channel_id=%s message_id=%s "
+                                    "error_type=%s action=dispatch_original_update",
+                                    channel_id,
+                                    message.id,
+                                    type(error).__name__,
+                                )
+                            else:
+                                if can_decouple and not _state_lock_held[0]:
+                                    await self._update_state_lock.acquire()
+                                    _state_lock_held[0] = True
+                                record_ingress(self, "hydration_completed")
+                                if not isinstance(diff, raw.types.updates.ChannelDifferenceEmpty):
+                                    users.update({u.id: u for u in diff.users})
+                                    chats.update({c.id: c for c in diff.chats})
+                                    is_min = any(
+                                        getattr(peer, "min", False)
+                                        for peer in chain(users.values(), chats.values())
+                                    )
+
+                    if parse_update:
+                        self.dispatcher.enqueue(update, users=users, chats=chats)
+                    else:
+                        self.dispatcher.enqueue(update, users=users, chats=chats, parse=False)
+
+                    # Hydrating a minimal channel update can suspend. Keep its cursor
+                    # recoverable until the hydrated update is available for dispatch.
+                    if update_state is not None:
+                        await self.storage.set_update_state(update_state)
+
+                current_epoch = getattr(self, "_update_state_epoch", 0)
+                prev_date = getattr(self, "_common_max_date", None)
+                prev_seq = getattr(self, "_common_max_seq", None)
+                if current_epoch == epoch_at_start:
+                    write_date = updates.date
+                    write_seq = updates.seq
                 else:
-                    self.dispatcher.enqueue(update, users=users, chats=chats, parse=False)
-
-                # Hydrating a minimal channel update can suspend. Keep its cursor
-                # recoverable until the hydrated update is available for dispatch.
-                if update_state is not None:
-                    await self.storage.set_update_state(update_state)
-
-            await self.storage.set_update_state(
-                UpdateState(0, None, None, updates.date, updates.seq)
-            )
+                    write_date = (
+                        updates.date
+                        if updates.date is not None
+                        and (prev_date is None or updates.date >= prev_date)
+                        else None
+                    )
+                    write_seq = (
+                        updates.seq
+                        if updates.seq is not None
+                        and (prev_seq is None or updates.seq >= prev_seq)
+                        else None
+                    )
+                if write_date is not None or write_seq is not None:
+                    await self.storage.set_update_state(
+                        UpdateState(0, None, None, write_date, write_seq)
+                    )
+                    self._update_state_epoch = current_epoch + 1
+                    if write_date is not None and (prev_date is None or write_date >= prev_date):
+                        self._common_max_date = write_date
+                    if write_seq is not None and (prev_seq is None or write_seq >= prev_seq):
+                        self._common_max_seq = write_seq
+            finally:
+                if reservation_done is not None:
+                    _release_channel_hydration_reservations(
+                        self, reserved_channels, reservation_done
+                    )
+                if hydration_started:
+                    remaining = max(0, getattr(self, "_active_channel_hydrations", 1) - 1)
+                    self._active_channel_hydrations = remaining
+                    if remaining == 0:
+                        _wake_hydration_drained_waiters(self)
         elif isinstance(updates, (raw.types.UpdateShortMessage, raw.types.UpdateShortChatMessage)):
             diff = await self.invoke(
                 raw.functions.updates.GetDifference(
@@ -1111,6 +1334,10 @@ class Client(Methods):
             await self.storage.set_update_state(
                 UpdateState(0, updates.pts, None, updates.date, None)
             )
+            self._update_state_epoch = getattr(self, "_update_state_epoch", 0) + 1
+            prev_date = getattr(self, "_common_max_date", None)
+            if updates.date is not None and (prev_date is None or updates.date >= prev_date):
+                self._common_max_date = updates.date
         elif isinstance(updates, raw.types.UpdateShort):
             await forget_changed_peer(peer_cache_for(self), updates.update)
             self.dispatcher.enqueue(
