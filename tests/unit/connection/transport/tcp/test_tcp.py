@@ -752,3 +752,115 @@ def test_generate_obfuscated2_nonce_avoids_every_fingerprintable_opening() -> No
         assert nonce[0] != ABRIDGED_OBFUSCATE_TAG[0]
         assert bytes(nonce[:4]) not in _OBFUSCATED2_RESERVED_PREFIXES
         assert nonce[4:8] != bytes(4)
+
+
+async def test_tcp_send_drain_tolerates_slow_forward_progress_and_aborts_true_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(TCP, "TIMEOUT", 0.05)
+    monkeypatch.setattr(TCP, "DRAIN_MAX_TIMEOUT", 0.25)
+
+    class _ProgressTransport:
+        def __init__(self, sizes: list[int]) -> None:
+            self._sizes = list(sizes)
+
+        def get_write_buffer_size(self) -> int:
+            return self._sizes.pop(0) if len(self._sizes) > 1 else self._sizes[0]
+
+    class _FakeWriter:
+        def __init__(self, sizes: list[int], drain_delay: float) -> None:
+            self.transport = _ProgressTransport(sizes)
+            self.drain_delay = drain_delay
+            self.written = bytearray()
+
+        def is_closing(self) -> bool:
+            return False
+
+        def write(self, data: bytes) -> None:
+            self.written.extend(data)
+
+        async def drain(self) -> None:
+            await asyncio.sleep(self.drain_delay)
+
+    # Active progress: write buffer shrinks across 2 TIMEOUT slices -> succeeds.
+    t_ok = TCPAbridged(dc_id=_DC_ID)
+    t_ok.writer = _FakeWriter([524_288, 262_144, 65_536, 0], drain_delay=0.11)  # type: ignore[assignment]
+    t_ok.marker_event.set()
+    await t_ok.send(b"x" * 16)
+    assert len(t_ok.writer.written) > 0
+
+    # True stall: write buffer never shrinks -> aborts on first TIMEOUT slice.
+    t_stall = TCPAbridged(dc_id=_DC_ID)
+    t_stall.writer = _FakeWriter([524_288, 524_288, 524_288], drain_delay=1.0)  # type: ignore[assignment]
+    t_stall.marker_event.set()
+    t0 = asyncio.get_running_loop().time()
+    with pytest.raises(OSError) as raised:
+        await t_stall.send(b"x" * 16)
+    assert isinstance(raised.value.__cause__, TimeoutError)
+    assert asyncio.get_running_loop().time() - t0 < 0.18
+
+    # Hard ceiling: even continuous tiny progress is bounded by DRAIN_MAX_TIMEOUT.
+    t_cap = TCPAbridged(dc_id=_DC_ID)
+    t_cap.writer = _FakeWriter([500_000 - i * 100 for i in range(20)], drain_delay=2.0)  # type: ignore[assignment]
+    t_cap.marker_event.set()
+    t0 = asyncio.get_running_loop().time()
+    with pytest.raises(OSError) as raised_cap:
+        await t_cap.send(b"x" * 16)
+    assert isinstance(raised_cap.value.__cause__, TimeoutError)
+    assert asyncio.get_running_loop().time() - t0 < 0.45
+
+    # Closing interrupts an actively progressing drain immediately and skips queued senders.
+    class _ClosableWriter(_FakeWriter):
+        def __init__(self, sizes: list[int], drain_delay: float) -> None:
+            super().__init__(sizes, drain_delay)
+            self._closed = False
+            self.drain_started = asyncio.Event()
+
+        def is_closing(self) -> bool:
+            return self._closed
+
+        def close(self) -> None:
+            self._closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+        async def drain(self) -> None:
+            self.drain_started.set()
+            await asyncio.sleep(self.drain_delay)
+
+    class _AbortableProgressTransport(_ProgressTransport):
+        def abort(self) -> None:
+            return None
+
+    t_close = TCPAbridged(dc_id=_DC_ID)
+    writer_close = _ClosableWriter([500_000 - i * 100 for i in range(50)], drain_delay=2.0)
+    writer_close.transport = _AbortableProgressTransport([500_000 - i * 100 for i in range(50)])
+    t_close.writer = writer_close  # type: ignore[assignment]
+    t_close.marker_event.set()
+
+    send1 = asyncio.create_task(t_close.send(b"a" * 16))
+    await asyncio.wait_for(writer_close.drain_started.wait(), timeout=1.0)
+    send2 = asyncio.create_task(t_close.send(b"b" * 16))
+    await asyncio.sleep(0)
+
+    t0 = asyncio.get_running_loop().time()
+    await t_close.close()
+    assert asyncio.get_running_loop().time() - t0 < 0.15
+    with pytest.raises(OSError) as raised_close:
+        await send1
+    assert isinstance(raised_close.value.__cause__, ConnectionResetError)
+    # Queued sender sees closing state after lock release and returns cleanly without writing.
+    await send2
+    assert b"b" * 16 not in writer_close.written
+
+    # External cancellation while draining propagates CancelledError cleanly.
+    t_cancel = TCPAbridged(dc_id=_DC_ID)
+    writer_cancel = _ClosableWriter([500_000, 250_000], drain_delay=2.0)
+    t_cancel.writer = writer_cancel  # type: ignore[assignment]
+    t_cancel.marker_event.set()
+    send_cancel = asyncio.create_task(t_cancel.send(b"c" * 16))
+    await asyncio.wait_for(writer_cancel.drain_started.wait(), timeout=1.0)
+    send_cancel.cancel("outer cancel")
+    with pytest.raises(asyncio.CancelledError):
+        await send_cancel

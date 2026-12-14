@@ -174,6 +174,7 @@ def build_obfuscated2_header(
 
 class TCP:
     TIMEOUT = 10
+    DRAIN_MAX_TIMEOUT: ClassVar[int] = 60
 
     # Set by a packet-framing subclass (TCPAbridged, TCPIntermediatePadded)
     #  safe to use over a WEB proxy: the 4-byte tag stock MTProxy uses to
@@ -213,6 +214,8 @@ class TCP:
         self._records: FakeTlsRecords | None = None
         self._encrypt: CipherArgs | None = None
         self._decrypt: CipherArgs | None = None
+        self._closing: bool = False
+        self._close_event = asyncio.Event()
 
     @property
     def is_web_proxy(self) -> bool:
@@ -525,6 +528,8 @@ class TCP:
         await self._connect_via_direct(destination)
 
     async def connect(self, address: tuple[str, int]) -> None:
+        self._closing = False
+        self._close_event.clear()
         # Every step of the WEB handshake is already bounded by the carrier's own
         #  timeouts, and they add up well past `TCP.TIMEOUT`: at 10s the relay
         #  never reaches the WELCOME that `_WELCOME_TIMEOUT` waits 30s for, so
@@ -551,6 +556,9 @@ class TCP:
         self._shutdown_executor_ref(self.crypto_executor)
 
     async def close(self) -> None:
+        if self._web_carrier is None:
+            self._closing = True
+            self._close_event.set()
         async with self.lock:
             if self._web_carrier is not None:
                 # Retain ownership on cancellation/failure, and do not turn a
@@ -576,9 +584,61 @@ class TCP:
             finally:
                 self.writer = None
 
+    async def _drain_writer(self, writer: asyncio.StreamWriter) -> None:
+        timeout = TCP.TIMEOUT
+        transport = getattr(writer, "transport", None)
+        get_buf = getattr(transport, "get_write_buffer_size", None)
+        if not callable(get_buf):
+            await asyncio.wait_for(writer.drain(), timeout=timeout)
+            return
+
+        last_pending = get_buf()
+        if not isinstance(last_pending, int) or last_pending <= 0:
+            await asyncio.wait_for(writer.drain(), timeout=timeout)
+            return
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(timeout, TCP.DRAIN_MAX_TIMEOUT)
+        drain_task = asyncio.create_task(writer.drain())
+        close_task = asyncio.create_task(self._close_event.wait())
+        try:
+            while True:
+                if self._closing:
+                    raise ConnectionResetError("Transport closing during drain")
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError
+                done, _ = await asyncio.wait(
+                    (drain_task, close_task),
+                    timeout=min(timeout, remaining),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if drain_task in done:
+                    await drain_task
+                    return
+                if self._closing or close_task in done:
+                    raise ConnectionResetError("Transport closing during drain")
+                current = get_buf()
+                if not isinstance(current, int) or current >= last_pending:
+                    raise TimeoutError
+                last_pending = current
+        finally:
+            pending = []
+            for task in (drain_task, close_task):
+                if not task.done():
+                    task.cancel()
+                    pending.append(task)
+            if pending:
+                await asyncio.wait(pending)
+            for task in (drain_task, close_task):
+                if task.done() and not task.cancelled():
+                    task.exception()
+
     async def send(self, data: bytes, wait_for_marker: bool = True) -> None:
         async with self.lock:
-            if self._web_carrier is None and (self.writer is None or self.writer.is_closing()):
+            if self._web_carrier is None and (
+                self._closing or self.writer is None or self.writer.is_closing()
+            ):
                 log.debug("Send called but writer is None or closing")
                 return None
 
@@ -615,7 +675,7 @@ class TCP:
                     # Bound native backpressure at its owner. Session cleanup
                     # waits for sends without imposing the update-worker grace
                     # period; WEB retains its separate HTTP request budgets.
-                    await asyncio.wait_for(self.writer.drain(), timeout=TCP.TIMEOUT)
+                    await self._drain_writer(self.writer)
                 log.debug("Send complete")
             except Exception as e:
                 log.error("Send failed: %s %s", type(e).__name__, e)
