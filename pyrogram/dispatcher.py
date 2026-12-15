@@ -425,27 +425,40 @@ class Dispatcher:
             )
             for key in key_tuple
         }
-        self._active_parsed_updates: frozenset[type] = frozenset()
-        self._has_raw_handler: bool = False
-        self._handler_index_groups: dict[int, list[Handler[Any]]] | None = None
-        self._handler_index_sig: tuple[tuple[int, int], ...] = ()
+        self._handler_index_snapshot: tuple[
+            dict[int, list[Handler[Any]]] | None,
+            tuple[tuple[int, int], ...],
+            frozenset[type],
+            bool,
+            tuple[tuple[tuple[Handler[Any], Any, bool], ...], ...],
+            dict[int, tuple[Any, bool]],
+        ] = (None, (), frozenset(), False, (), {})
 
     @staticmethod
     def _groups_signature(groups: dict[int, list[Handler[Any]]]) -> tuple[tuple[int, int], ...]:
         return tuple((g, len(hs)) for g, hs in groups.items())
 
-    def _rebuild_handler_index(self, groups: dict[int, list[Handler[Any]]]) -> tuple[frozenset[type], bool]:
-        """Compute which raw update types actually have a registered parsed handler."""
+    def _build_handler_index(self, groups: dict[int, list[Handler[Any]]]):
+        """Build an immutable handler index snapshot for the exact groups dict."""
         registered_types: set[type] = set()
         has_raw = False
+        raw_groups: list[tuple[tuple[Handler[Any], Any, bool], ...]] = []
+        is_coro_map: dict[int, tuple[Any, bool]] = {}
         for handlers in groups.values():
+            group_raw: list[tuple[Handler[Any], Any, bool]] = []
             for handler in handlers:
+                cb = handler.callback
+                is_coro = inspect.iscoroutinefunction(cb)
+                is_coro_map[id(handler)] = (cb, is_coro)
                 if isinstance(handler, ErrorHandler):
                     continue
                 if isinstance(handler, RawUpdateHandler):
                     has_raw = True
+                    group_raw.append((handler, cb, is_coro))
                     continue
                 registered_types.add(type(handler))
+            if group_raw:
+                raw_groups.append(tuple(group_raw))
         if not registered_types:
             active = frozenset()
         else:
@@ -454,11 +467,24 @@ class Dispatcher:
                 for update_cls, target_handler_cls in self._update_handler_types.items()
                 if any(issubclass(reg_cls, target_handler_cls) or issubclass(target_handler_cls, reg_cls) for reg_cls in registered_types)
             )
-        self._active_parsed_updates = active
-        self._has_raw_handler = has_raw
-        self._handler_index_groups = groups
-        self._handler_index_sig = self._groups_signature(groups)
-        return active, has_raw
+        return (
+            groups,
+            self._groups_signature(groups),
+            active,
+            has_raw,
+            tuple(raw_groups),
+            is_coro_map,
+        )
+
+    def _rebuild_handler_index(self, groups: dict[int, list[Handler[Any]]]):
+        """Rebuild and atomically publish the handler index snapshot under _groups_lock."""
+        with self._groups_lock:
+            current_groups = self.groups
+            target_groups = current_groups if current_groups is not None else groups
+            snap = self._build_handler_index(target_groups)
+            if target_groups is self.groups:
+                self._handler_index_snapshot = snap
+            return snap
 
     # Rebuilds the queue for the loop about to run it. Why, on
     #  `Client._rebuild_loop_bound_state`.
@@ -529,7 +555,7 @@ class Dispatcher:
             if clear_handlers:
                 with self._groups_lock:
                     self.groups = {}
-                    self._rebuild_handler_index(self.groups)
+                    self._handler_index_snapshot = self._build_handler_index(self.groups)
 
             log.info("Stopped %s HandlerTasks", self.client.workers)
 
@@ -558,8 +584,9 @@ class Dispatcher:
             groups = self._copy_groups()
             groups.setdefault(group, []).append(handler)
 
-            self.groups = dict(sorted(groups.items()))
-            self._rebuild_handler_index(self.groups)
+            new_groups = dict(sorted(groups.items()))
+            self.groups = new_groups
+            self._handler_index_snapshot = self._build_handler_index(new_groups)
 
     def remove_handler(self, handler: Handler[Any], group: int) -> None:
         with self._groups_lock:
@@ -573,7 +600,7 @@ class Dispatcher:
                 del groups[group]
 
             self.groups = groups
-            self._rebuild_handler_index(self.groups)
+            self._handler_index_snapshot = self._build_handler_index(groups)
 
     def _copy_groups(self) -> dict[int, list[Handler[Any]]]:
         """A copy the registration methods edit, so a dispatching worker keeps the old one."""
@@ -590,14 +617,18 @@ class Dispatcher:
                 groups = self.groups
                 if not groups:
                     continue
-                if (
-                    self._handler_index_groups is not groups
-                    or self._groups_signature(groups) != self._handler_index_sig
-                ):
-                    active_parsed, has_raw = self._rebuild_handler_index(groups)
-                else:
-                    active_parsed = self._active_parsed_updates
-                    has_raw = self._has_raw_handler
+                snap = self._handler_index_snapshot
+                if snap[0] is not groups or self._groups_signature(groups) != snap[1]:
+                    with self._groups_lock:
+                        current_groups = self.groups
+                        snap = self._handler_index_snapshot
+                        if snap[0] is not current_groups or self._groups_signature(current_groups) != snap[1]:
+                            snap = self._build_handler_index(current_groups)
+                            self._handler_index_snapshot = snap
+                        groups = current_groups
+                _, _, active_parsed, has_raw, raw_only_groups, is_coro_map = snap
+                if not groups:
+                    continue
 
                 update, users, chats = packet
                 update_cls = type(update)
@@ -611,9 +642,47 @@ class Dispatcher:
                 if parser is None and not has_raw:
                     continue
 
-                parsed_update, handler_type = (
-                    await parser(update, users, chats) if parser is not None else (None, type(None))
-                )
+                if parser is None:
+                    for raw_group in raw_only_groups:
+                        for handler, cached_cb, cached_is_coro in raw_group:
+                            try:
+                                if not await handler.check(self.client, update):
+                                    continue
+                            except Exception as e:
+                                log.exception(e)
+                                continue
+
+                            try:
+                                cb = handler.callback
+                                is_coro = cached_is_coro if cb is cached_cb else inspect.iscoroutinefunction(cb)
+                                if is_coro:
+                                    await cb(self.client, update, users, chats)
+                                else:
+                                    await asyncio.get_running_loop().run_in_executor(
+                                        self.client.executor,
+                                        cb,
+                                        self.client,
+                                        update,
+                                        users,
+                                        chats,
+                                    )
+                            except pyrogram.StopPropagation:
+                                raise
+                            except pyrogram.ContinuePropagation:
+                                continue
+                            except Exception as exc:
+                                await self.handle_update_handler_exception(
+                                    exc,
+                                    handler,
+                                    update,
+                                    users,
+                                    chats,
+                                )
+
+                            break
+                    continue
+
+                parsed_update, handler_type = await parser(update, users, chats)
 
                 for group in groups.values():
                     for handler in group:
@@ -642,12 +711,18 @@ class Dispatcher:
                             continue
 
                         try:
-                            if inspect.iscoroutinefunction(handler.callback):
-                                await handler.callback(self.client, *args)
+                            cb = handler.callback
+                            cached = is_coro_map.get(id(handler))
+                            if cached is not None and cached[0] is cb:
+                                is_coro = cached[1]
+                            else:
+                                is_coro = inspect.iscoroutinefunction(cb)
+                            if is_coro:
+                                await cb(self.client, *args)
                             else:
                                 await asyncio.get_running_loop().run_in_executor(
                                     self.client.executor,
-                                    handler.callback,
+                                    cb,
                                     self.client,
                                     *args,
                                 )

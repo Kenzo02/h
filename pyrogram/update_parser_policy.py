@@ -24,9 +24,17 @@ log = logging.getLogger(__name__)
 
 def should_parse_update(client: Client, update: raw.base.Update) -> bool:
     policy = getattr(client, "update_parser_policy", None)
-    if policy is None or not (
-        isinstance(update, raw.types.UpdateNewChannelMessage)
-        and isinstance(update.message, raw.types.Message)
+    if policy is None:
+        return True
+    if not (
+        (
+            isinstance(
+                update,
+                (raw.types.UpdateNewChannelMessage, raw.types.UpdateEditChannelMessage),
+            )
+            and isinstance(update.message, raw.types.Message)
+        )
+        or isinstance(update, raw.types.UpdateDeleteChannelMessages)
     ):
         return True
     try:

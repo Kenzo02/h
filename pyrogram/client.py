@@ -1066,6 +1066,25 @@ class Client(Methods):
             reservation_done: asyncio.Future[None] | None = None
             hydration_started = False
             epoch_at_start = getattr(self, "_update_state_epoch", 0)
+            pending_update_states: list[UpdateState] = []
+
+            async def _flush_pending_update_states() -> None:
+                if not pending_update_states:
+                    return
+                batch = tuple(pending_update_states)
+                pending_update_states.clear()
+                if len(batch) == 1:
+                    await self.storage.set_update_state(batch[0])
+                    return
+                if getattr(self, "_storage_batch_update_state", True):
+                    try:
+                        await self.storage.set_update_state(batch)
+                        return
+                    except (TypeError, AttributeError):
+                        self._storage_batch_update_state = False
+                for state in batch:
+                    await self.storage.set_update_state(state)
+
             try:
                 hydration_queues = getattr(self, "_hydration_channel_queues", None)
                 if hydration_queues and _state_lock_held is not None and _state_lock_held[0]:
@@ -1154,6 +1173,7 @@ class Client(Methods):
                         message = update.message
 
                         if not isinstance(message, raw.types.MessageEmpty):
+                            await _flush_pending_update_states()
                             record_ingress(self, "hydration_attempts")
                             # Decouple network GetChannelDifference RPC from the global lock when
                             # the remaining tail of this container touches only this channel and no
@@ -1261,9 +1281,12 @@ class Client(Methods):
                         self.dispatcher.enqueue(update, users=users, chats=chats, parse=False)
 
                     # Hydrating a minimal channel update can suspend. Keep its cursor
-                    # recoverable until the hydrated update is available for dispatch.
+                    # recoverable until the hydrated update is available for dispatch,
+                    # batching consecutive non-suspending states in one storage call.
                     if update_state is not None:
-                        await self.storage.set_update_state(update_state)
+                        pending_update_states.append(update_state)
+
+                await _flush_pending_update_states()
 
                 current_epoch = getattr(self, "_update_state_epoch", 0)
                 prev_date = getattr(self, "_common_max_date", None)
@@ -1294,15 +1317,18 @@ class Client(Methods):
                     if write_seq is not None and (prev_seq is None or write_seq >= prev_seq):
                         self._common_max_seq = write_seq
             finally:
-                if reservation_done is not None:
-                    _release_channel_hydration_reservations(
-                        self, reserved_channels, reservation_done
-                    )
-                if hydration_started:
-                    remaining = max(0, getattr(self, "_active_channel_hydrations", 1) - 1)
-                    self._active_channel_hydrations = remaining
-                    if remaining == 0:
-                        _wake_hydration_drained_waiters(self)
+                try:
+                    await _flush_pending_update_states()
+                finally:
+                    if reservation_done is not None:
+                        _release_channel_hydration_reservations(
+                            self, reserved_channels, reservation_done
+                        )
+                    if hydration_started:
+                        remaining = max(0, getattr(self, "_active_channel_hydrations", 1) - 1)
+                        self._active_channel_hydrations = remaining
+                        if remaining == 0:
+                            _wake_hydration_drained_waiters(self)
         elif isinstance(updates, (raw.types.UpdateShortMessage, raw.types.UpdateShortChatMessage)):
             diff = await self.invoke(
                 raw.functions.updates.GetDifference(
