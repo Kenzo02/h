@@ -161,6 +161,15 @@ class SQLiteStorage(Storage):
         self._peer_cache: OrderedDict[int, tuple[int, str, str | None, float | None]] = (
             OrderedDict()
         )
+        # Bounded in-memory username cache: peer_id -> (usernames, mono_synced_at, wall_synced_at)
+        self._username_cache: OrderedDict[int, tuple[tuple[str, ...], float, float]] = (
+            OrderedDict()
+        )
+        self._username_owners: dict[str, int] = {}
+        self._username_tx_ready: bool = False
+        self._username_tx_gen: int = 0
+        self._username_cache_data_version: int | None = None
+        self._known_total_changes: int = 0
 
         self.session_string = session_string
         self.in_memory = in_memory
@@ -187,6 +196,86 @@ class SQLiteStorage(Storage):
     def conn(self, value: sqlite3.Connection | None) -> None:
         self._conn = value
         self._peer_cache.clear()
+        self._clear_username_cache()
+        self._username_tx_ready = False
+        self._username_tx_gen = 0
+        self._known_total_changes = value.total_changes if value is not None else 0
+
+    def _clear_username_cache(self) -> None:
+        self._username_cache.clear()
+        self._username_owners.clear()
+        self._username_cache_data_version = None
+
+    def _init_username_tx_marker(self) -> bool:
+        conn = self._conn
+        if conn is None or conn.isolation_level is None or conn.in_transaction:
+            return False
+        try:
+            with conn:
+                conn.execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS _kg_uname_tx "
+                    "(seq INTEGER PRIMARY KEY CHECK (seq = 1), gen INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO temp._kg_uname_tx (seq, gen) VALUES (1, 0)"
+                )
+            row = conn.execute(
+                "SELECT gen FROM temp._kg_uname_tx WHERE seq = 1"
+            ).fetchone()
+            if row is None:
+                return False
+            self._username_tx_gen = int(row[0])
+            self._username_tx_ready = True
+            self._known_total_changes = conn.total_changes
+            return True
+        except sqlite3.Error:
+            self._username_tx_ready = False
+            return False
+
+    def _sync_known_changes_before_write(self) -> None:
+        conn = self._conn
+        if conn is not None and conn.total_changes != self._known_total_changes:
+            self._clear_username_cache()
+
+    def _record_known_changes_after_write(self) -> None:
+        conn = self._conn
+        if conn is not None:
+            self._known_total_changes = conn.total_changes
+
+    def _evict_cached_username_peer(self, peer_id: int) -> None:
+        previous = self._username_cache.pop(peer_id, None)
+        if previous is None:
+            return
+        for uname in previous[0]:
+            if self._username_owners.get(uname) == peer_id:
+                del self._username_owners[uname]
+
+    def _cache_usernames_batch(
+        self,
+        written: list[tuple[int, tuple[str, ...]]],
+        mono_now: float,
+        wall_now: float,
+    ) -> None:
+        cache = self._username_cache
+        owners = self._username_owners
+        # First clear old ownership for every peer being rewritten and any
+        # third-party peer whose username was reassigned to this batch.
+        for peer_id, names in written:
+            self._evict_cached_username_peer(peer_id)
+            for uname in names:
+                prev_owner = owners.get(uname)
+                if prev_owner is not None and prev_owner != peer_id:
+                    self._evict_cached_username_peer(prev_owner)
+        for peer_id, names in written:
+            cache[peer_id] = (names, mono_now, wall_now)
+            cache.move_to_end(peer_id)
+            for uname in names:
+                owners[uname] = peer_id
+            if len(cache) > self.PEER_CACHE_MAX_SIZE:
+                evicted_id, evicted_entry = cache.popitem(last=False)
+                for uname in evicted_entry[0]:
+                    if owners.get(uname) == evicted_id:
+                        del owners[uname]
 
     def _cache_peer(
         self,
@@ -248,6 +337,8 @@ class SQLiteStorage(Storage):
             version += 1
 
         await self.version(version)
+        self._clear_username_cache()
+        self._record_known_changes_after_write()
 
     async def create(self):
         with self.conn:
@@ -259,6 +350,8 @@ class SQLiteStorage(Storage):
                 "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (2, "149.154.167.51", 443, None, None, None, 0, None, None),
             )
+        self._clear_username_cache()
+        self._record_known_changes_after_write()
 
     async def open(self):
         self._peer_cache.clear()
@@ -295,6 +388,7 @@ class SQLiteStorage(Storage):
                     log.warning(
                         "You are using an old session string format. Use export_session_string to update"
                     )
+                    self._init_username_tx_marker()
                     return
 
                 dc_id, api_id, test_mode, auth_key, user_id, is_bot = struct.unpack(
@@ -315,6 +409,7 @@ class SQLiteStorage(Storage):
                 await self.is_bot(is_bot)
                 await self.date(0)
 
+            self._init_username_tx_marker()
             return
 
         path = self.database
@@ -337,16 +432,24 @@ class SQLiteStorage(Storage):
             with self.conn:
                 self.conn.execute("VACUUM")
 
+        self._init_username_tx_marker()
+
     async def save(self):
         await self.date(int(time.time()))
         self.conn.commit()
 
     async def close(self):
         self._peer_cache.clear()
+        self._clear_username_cache()
+        self._username_tx_ready = False
+        self._username_tx_gen = 0
         self.conn.close()
 
     async def delete(self):
         self._peer_cache.clear()
+        self._clear_username_cache()
+        self._username_tx_ready = False
+        self._username_tx_gen = 0
         if not self.in_memory:
             Path(self.database).unlink()
 
@@ -382,6 +485,7 @@ class SQLiteStorage(Storage):
         if not to_write:
             return
 
+        self._sync_known_changes_before_write()
         try:
             self.conn.executemany(
                 "REPLACE INTO peers (id, access_hash, type, phone_number) VALUES (?, ?, ?, ?)",
@@ -390,17 +494,17 @@ class SQLiteStorage(Storage):
         except BaseException:
             for peer in to_write:
                 cache.pop(peer[0], None)
+            self._clear_username_cache()
             raise
+        self._record_known_changes_after_write()
         for peer_id, access_hash, peer_type, phone_number in to_write:
             self._cache_peer(peer_id, access_hash, peer_type, phone_number, now)
 
-    async def update_usernames(self, usernames: Iterable[tuple[int, list[str | None]]]):
-        usernames = list(usernames)
-
-        if not usernames:
-            return
-
-        ids = [id_ for id_, _ in usernames]
+    def _write_usernames_sql(
+        self,
+        entries: list[tuple[int, list[str | None] | tuple[str, ...]]],
+    ) -> None:
+        ids = [id_ for id_, _ in entries]
         placeholders = ", ".join("?" for _ in ids)
 
         self.conn.execute(
@@ -410,7 +514,7 @@ class SQLiteStorage(Storage):
 
         rows = [
             (id_, username)
-            for id_, names in usernames
+            for id_, names in entries
             for username in names
             if username is not None
         ]
@@ -433,6 +537,165 @@ class SQLiteStorage(Storage):
             ids,
         )
 
+    async def update_usernames(self, usernames: Iterable[tuple[int, list[str | None]]]):
+        usernames = list(usernames)
+
+        if not usernames:
+            return
+
+        conn = self.conn
+        use_cache = conn.isolation_level is not None
+        if use_cache and not self._username_tx_ready:
+            use_cache = self._init_username_tx_marker()
+
+        dv_before: int | None = None
+        current_gen = 0
+        if use_cache:
+            try:
+                if self.in_memory:
+                    row = conn.execute(
+                        "SELECT gen FROM temp._kg_uname_tx WHERE seq = 1"
+                    ).fetchone()
+                    if row is None:
+                        use_cache = False
+                    else:
+                        current_gen = int(row[0])
+                else:
+                    row = conn.execute(
+                        "SELECT (SELECT data_version FROM pragma_data_version), gen "
+                        "FROM temp._kg_uname_tx WHERE seq = 1"
+                    ).fetchone()
+                    if row is None:
+                        use_cache = False
+                    else:
+                        dv_before = int(row[0])
+                        current_gen = int(row[1])
+            except sqlite3.Error:
+                self._username_tx_ready = False
+                self._clear_username_cache()
+                use_cache = False
+
+        if not use_cache:
+            self._clear_username_cache()
+            self._write_usernames_sql(usernames)
+            self._record_known_changes_after_write()
+            return
+
+        # Invalidate on any local rollback (temp._kg_uname_tx.gen rolled back),
+        # direct raw SQL write on self.conn (total_changes mismatch), or commit
+        # by another connection (PRAGMA data_version mismatch).
+        if (
+            current_gen != self._username_tx_gen
+            or conn.total_changes != self._known_total_changes
+            or (not self.in_memory and dv_before != self._username_cache_data_version)
+        ):
+            self._clear_username_cache()
+            self._username_tx_gen = current_gen
+            self._known_total_changes = conn.total_changes
+            if not self.in_memory:
+                self._username_cache_data_version = dv_before
+
+        # Degenerate batches (duplicate peer_id or conflicting username inside
+        # one batch) bypass cache skipping so exact SQL semantics stay intact.
+        seen_ids: set[int] = set()
+        seen_names: set[str] = set()
+        normalized: list[tuple[int, tuple[str, ...]]] = []
+        has_intra_batch_conflict = False
+        for peer_id, names in usernames:
+            if peer_id in seen_ids:
+                has_intra_batch_conflict = True
+                break
+            seen_ids.add(peer_id)
+            clean: list[str] = []
+            for uname in names:
+                if uname is None:
+                    continue
+                if uname in seen_names:
+                    has_intra_batch_conflict = True
+                    break
+                seen_names.add(uname)
+                clean.append(uname)
+            if has_intra_batch_conflict:
+                break
+            normalized.append((peer_id, tuple(clean)))
+
+        if has_intra_batch_conflict:
+            next_gen = current_gen + 1
+            try:
+                self._write_usernames_sql(usernames)
+                conn.execute(
+                    "UPDATE temp._kg_uname_tx SET gen = ? WHERE seq = 1",
+                    (next_gen,),
+                )
+            except BaseException:
+                self._clear_username_cache()
+                raise
+            self._clear_username_cache()
+            self._username_tx_gen = next_gen
+            self._known_total_changes = conn.total_changes
+            return
+
+        mono_now = time.monotonic()
+        wall_now = time.time()
+        refresh_window = self.PEER_SYNC_REFRESH_SECONDS
+        cache = self._username_cache
+        owners = self._username_owners
+        to_write: list[tuple[int, tuple[str, ...]]] = []
+
+        for peer_id, norm_names in normalized:
+            cached = cache.get(peer_id)
+            if (
+                cached is not None
+                and cached[0] == norm_names
+                and (mono_now - cached[1]) < refresh_window
+                and abs(wall_now - cached[2]) < refresh_window
+                and all(owners.get(u) == peer_id for u in norm_names)
+            ):
+                cache.move_to_end(peer_id)
+                continue
+            to_write.append((peer_id, norm_names))
+
+        if not to_write:
+            return
+
+        next_gen = current_gen + 1
+        try:
+            self._write_usernames_sql(to_write)
+            conn.execute(
+                "UPDATE temp._kg_uname_tx SET gen = ? WHERE seq = 1",
+                (next_gen,),
+            )
+            # For file-backed DBs, re-read PRAGMA data_version while still inside
+            # the write transaction (holding SQLite's RESERVED lock). If another
+            # connection committed between dv_before and our write lock, replay
+            # any cache-skipped peers from the current authoritative batch inside
+            # the same locked transaction, then clear the cache rather than
+            # adopting dv_after with stale peer owners.
+            dv_after = (
+                int(conn.execute("PRAGMA data_version").fetchone()[0])
+                if not self.in_memory
+                else None
+            )
+            if not self.in_memory and dv_after != dv_before and len(to_write) < len(normalized):
+                self._write_usernames_sql(normalized)
+                conn.execute(
+                    "UPDATE temp._kg_uname_tx SET gen = ? WHERE seq = 1",
+                    (next_gen,),
+                )
+        except BaseException:
+            self._clear_username_cache()
+            raise
+
+        self._username_tx_gen = next_gen
+        self._known_total_changes = conn.total_changes
+        if not self.in_memory and dv_after != dv_before:
+            self._clear_username_cache()
+            return
+
+        self._cache_usernames_batch(to_write, mono_now, wall_now)
+        if not self.in_memory:
+            self._username_cache_data_version = dv_before
+
     async def get_update_states(self, ids: int | Iterable[int] | None = None):
         query = "SELECT id, pts, qts, date, seq FROM update_state"
 
@@ -453,6 +716,7 @@ class SQLiteStorage(Storage):
     async def set_update_state(self, update_state: UpdateState | Iterable[UpdateState]):
         states = [update_state] if isinstance(update_state, UpdateState) else update_state
 
+        self._sync_known_changes_before_write()
         self.conn.executemany(
             "INSERT INTO update_state (id, pts, qts, date, seq) VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET "
@@ -462,13 +726,16 @@ class SQLiteStorage(Storage):
             "seq = COALESCE(excluded.seq, update_state.seq)",
             [(state.id, state.pts, state.qts, state.date, state.seq) for state in states],
         )
+        self._record_known_changes_after_write()
 
     async def delete_update_state(self, state_id):
+        self._sync_known_changes_before_write()
         if isinstance(state_id, int):
             self.conn.execute(
                 "DELETE FROM update_state WHERE id = ?",
                 (state_id,),
             )
+            self._record_known_changes_after_write()
             return
 
         state_ids = tuple(state_id)
@@ -482,6 +749,7 @@ class SQLiteStorage(Storage):
             f"DELETE FROM update_state WHERE id IN ({placeholders})",
             state_ids,
         )
+        self._record_known_changes_after_write()
 
     async def get_peer_by_id(self, peer_id: int):
         cached = self._peer_cache.get(peer_id)
@@ -530,8 +798,10 @@ class SQLiteStorage(Storage):
         return self.conn.execute(f"SELECT {attr} FROM {table}").fetchone()[0]
 
     async def _set(self, table: str, attr: str, value: Any):
+        self._sync_known_changes_before_write()
         with self.conn:
             self.conn.execute(f"UPDATE {table} SET {attr} = ?", (value,))
+        self._record_known_changes_after_write()
 
     async def _accessor(self, table: str, attr: str, value: Any = MISSING):
         return (
