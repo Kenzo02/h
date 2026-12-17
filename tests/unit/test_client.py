@@ -447,3 +447,392 @@ async def test_a_failed_write_releases_the_download_slot_at_once(
         await downloader.handle_download(packet)
 
     assert not downloader.get_file_semaphore.locked()
+
+
+class _MultiSessionDownloader(Downloader):
+    def __init__(self, primary, extra_factory) -> None:
+        super().__init__(b"")
+        self.name = "downloader"
+        self.primary = primary
+        self.extra_factory = extra_factory
+        self.temp_calls = 0
+
+    async def get_session(
+        self,
+        dc_id: int,
+        *,
+        is_media: bool = False,
+        temporary: bool = False,
+        export_authorization: bool = True,
+        _upload_fallback: bool = False,
+    ):
+        if temporary:
+            assert is_media is True
+            assert export_authorization is False
+            assert _upload_fallback is True
+            self.temp_calls += 1
+            return await self.extra_factory(self.temp_calls)
+        return self.primary
+
+
+class _TrackedDownloadSession:
+    def __init__(self, payload: bytes, *, delay_by_offset: dict[int, float] | None = None) -> None:
+        self.payload = payload
+        self.delay_by_offset = delay_by_offset or {}
+        self.offsets: list[int] = []
+        self.stops = 0
+
+    async def invoke(self, query: raw.functions.upload.GetFile, *, sleep_threshold: int = 0):
+        delay = self.delay_by_offset.get(query.offset, 0.0)
+        if delay:
+            await asyncio.sleep(delay)
+        self.offsets.append(query.offset)
+        chunk = self.payload[query.offset : query.offset + query.limit]
+        return raw.types.upload.File(
+            type=raw.types.storage.FileUnknown(),
+            mtime=0,
+            bytes=chunk,
+        )
+
+    async def stop(self) -> None:
+        self.stops += 1
+
+
+async def test_big_file_download_sessions_stripes_in_order_and_stops_all_extras() -> None:
+    chunks_expected = [bytes([i % 251]) * _CHUNK_SIZE for i in range(17)]
+    chunks_expected.append(b"tail-bytes")
+    payload = b"".join(chunks_expected)
+    # Slow down an early offset so later offsets complete out of order on other sessions.
+    delays = {_CHUNK_SIZE: 0.03, 2 * _CHUNK_SIZE: 0.02}
+    primary = _TrackedDownloadSession(payload, delay_by_offset=delays)
+    extras: list[_TrackedDownloadSession] = []
+
+    async def make_extra(_idx: int):
+        sess = _TrackedDownloadSession(payload, delay_by_offset=delays)
+        extras.append(sess)
+        return sess
+
+    downloader = _MultiSessionDownloader(primary, make_extra)
+    downloader.big_file_download_sessions = 4
+
+    received: list[bytes] = []
+    async with aclosing(downloader.get_file(_document_file_id(), len(payload))) as stream:
+        async for chunk in stream:
+            received.append(chunk)
+
+    assert received == chunks_expected
+    assert downloader.temp_calls == 3
+    assert len(extras) == 3
+    assert all(len(s.offsets) > 0 for s in [primary, *extras])
+    assert primary.stops == 0
+    assert all(s.stops == 1 for s in extras)
+    assert not downloader.get_file_semaphore.locked()
+
+
+async def test_big_file_download_sessions_fails_open_on_start_error_and_mid_download_drop() -> None:
+    chunks_expected = [bytes([i % 251]) * _CHUNK_SIZE for i in range(17)]
+    payload = b"".join(chunks_expected)
+    primary = _TrackedDownloadSession(payload)
+    extras: list[_TrackedDownloadSession] = []
+    dropped_once = False
+
+    class _FlakyDownloadSession(_TrackedDownloadSession):
+        async def invoke(self, query, *, sleep_threshold: int = 0):
+            nonlocal dropped_once
+            if not dropped_once:
+                dropped_once = True
+                raise ConnectionError("extra download socket dropped")
+            return await super().invoke(query, sleep_threshold=sleep_threshold)
+
+    async def make_extra(idx: int):
+        if idx == 1:
+            raise TimeoutError("optional download session connect timeout")
+        sess = _FlakyDownloadSession(payload)
+        extras.append(sess)
+        return sess
+
+    downloader = _MultiSessionDownloader(primary, make_extra)
+    downloader.big_file_download_sessions = 3
+
+    received = [chunk async for chunk in downloader.get_file(_document_file_id(), len(payload))]
+    assert b"".join(received) == payload
+    assert received == [*chunks_expected, b""]
+    assert dropped_once is True
+    assert primary.stops == 0
+    assert len(extras) == 1 and extras[0].stops == 1
+    assert not downloader.get_file_semaphore.locked()
+
+
+async def test_big_file_download_sessions_early_close_and_floodwait_preserve_cleanup_error() -> None:
+    from pyrogram.errors import FloodWait
+    from pyrogram.session.session import SessionCleanupError
+
+    payload = b"z" * (18 * _CHUNK_SIZE)
+    cleanup_err = SessionCleanupError("extra download stop failed")
+    extras: list[object] = []
+
+    class _FailingStopSession(_TrackedDownloadSession):
+        def __init__(self, fail_stop: bool = False, flood_offset: int | None = None) -> None:
+            super().__init__(payload)
+            self.fail_stop = fail_stop
+            self.flood_offset = flood_offset
+
+        async def invoke(self, query, *, sleep_threshold: int = 0):
+            if self.flood_offset is not None and query.offset == self.flood_offset:
+                raise FloodWait(42)
+            return await super().invoke(query, sleep_threshold=sleep_threshold)
+
+        async def stop(self) -> None:
+            self.stops += 1
+            if self.fail_stop:
+                raise cleanup_err
+
+    primary = _FailingStopSession()
+
+    async def make_extra(idx: int):
+        sess = _FailingStopSession(fail_stop=(idx == 1), flood_offset=(2 * _CHUNK_SIZE if idx == 2 else None))
+        extras.append(sess)
+        return sess
+
+    downloader = _MultiSessionDownloader(primary, make_extra)
+    downloader.big_file_download_sessions = 3
+
+    with pytest.raises(SessionCleanupError) as raised:
+        async with aclosing(downloader.get_file(_document_file_id(), len(payload))) as stream:
+            first = await anext(stream)
+            assert len(first) == _CHUNK_SIZE
+    assert raised.value is cleanup_err
+    assert primary.stops == 0
+    assert len(extras) == 2 and all(s.stops == 1 for s in extras)
+    assert not downloader.get_file_semaphore.locked()
+
+    # FloodWait propagates untouched and stops all extra sessions cleanly.
+    extras.clear()
+    primary_fw = _FailingStopSession()
+
+    async def make_fw_extra(idx: int):
+        sess = _FailingStopSession(fail_stop=False, flood_offset=(2 * _CHUNK_SIZE if idx == 1 else None))
+        extras.append(sess)
+        return sess
+
+    downloader_fw = _MultiSessionDownloader(primary_fw, make_fw_extra)
+    downloader_fw.big_file_download_sessions = 3
+    with pytest.raises(FloodWait) as fw_raised:
+        async with aclosing(downloader_fw.get_file(_document_file_id(), len(payload))) as stream:
+            async for _chunk in stream:
+                pass
+    assert fw_raised.value.value == 42
+    assert len(extras) == 2 and all(s.stops == 1 for s in extras)
+    assert not downloader_fw.get_file_semaphore.locked()
+
+
+async def test_big_file_download_sessions_skipped_for_small_files_short_limits_and_invalid_config() -> None:
+    payload = b"m" * (18 * _CHUNK_SIZE)
+    primary = _TrackedDownloadSession(payload)
+
+    async def should_not_open(_idx: int):
+        raise AssertionError("extra download session should not be opened")
+
+    downloader = _MultiSessionDownloader(primary, should_not_open)
+    downloader.big_file_download_sessions = 4
+
+    # Below 16 MiB threshold.
+    small = b"s" * (4 * _CHUNK_SIZE)
+    downloader.primary = _TrackedDownloadSession(small)
+    assert b"".join([c async for c in downloader.get_file(_document_file_id(), len(small))]) == small
+    assert downloader.temp_calls == 0
+
+    # limit=1 overlap probe on an 18 MiB file must not open extra sessions.
+    downloader.primary = primary
+    probe = [c async for c in downloader.get_file(_document_file_id(), len(payload), limit=1, offset=5)]
+    assert len(probe) == 1 and len(probe[0]) == _CHUNK_SIZE
+    assert downloader.temp_calls == 0
+
+    # Tail < 16 MiB remaining on an 18 MiB file must not open extra sessions.
+    tail = [c async for c in downloader.get_file(_document_file_id(), len(payload), offset=10)]
+    assert b"".join(tail) == payload[10 * _CHUNK_SIZE :]
+    assert downloader.temp_calls == 0
+
+    # Non-numeric / None config degrades cleanly to 1 session.
+    downloader.big_file_download_sessions = None  # type: ignore[assignment]
+    whole = [c async for c in downloader.get_file(_document_file_id(), len(payload))]
+    assert b"".join(whole) == payload
+    assert downloader.temp_calls == 0
+
+
+async def test_big_file_download_extra_session_real_get_session_propagates_cleanup_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real Client.get_session with _upload_fallback=True propagates SessionCleanupError on start+stop failure."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from pyrogram.session.session import SessionCleanupError
+
+    cleanup_err = SessionCleanupError("temp extra download session stop failed")
+    payload = b"q" * (17 * _CHUNK_SIZE + 123)
+    primary = _TrackedDownloadSession(payload)
+    primary.auth_key = b"\x00" * 256  # type: ignore[attr-defined]
+    primary.server_address = "149.154.167.50"  # type: ignore[attr-defined]
+    primary.port = 443  # type: ignore[attr-defined]
+
+    class BrokenTempSession:
+        def __init__(self, *args, **kwargs) -> None:
+            self.state = SimpleNamespace(name="STARTING")
+            self.restart_task = None
+            self.server_address = "149.154.167.50"
+            self.port = 443
+            self._upload_fallback = False
+            self._initial_start_owner = None
+
+        async def start(self) -> None:
+            assert self._upload_fallback is True
+            raise ConnectionError("handshake failed")
+
+        async def stop(self) -> None:
+            raise cleanup_err
+
+    monkeypatch.setattr("pyrogram.client.Session", BrokenTempSession)
+
+    class RealGetSessionDownloader(Downloader):
+        def __init__(self) -> None:
+            super().__init__(payload)
+            self.name = "downloader"
+            self.ipv6 = False
+            self.proxy = None
+            self.session = primary
+            self.sessions = {2: primary}
+            self.media_sessions = {2: primary}
+            self.business_connections: dict[str, int] = {}
+            self.storage = SimpleNamespace(
+                dc_id=AsyncMock(return_value=2),
+                test_mode=AsyncMock(return_value=False),
+            )
+
+        async def get_dc_option(self, dc_id=None, is_media=False, is_cdn=False, ipv6=False):
+            return SimpleNamespace(ip_address="149.154.167.50", port=443)
+
+        async def get_session(self, *args, **kwargs):
+            return await Client.get_session(self, *args, **kwargs)
+
+    downloader = RealGetSessionDownloader()
+    downloader.big_file_download_sessions = 2
+    with pytest.raises(SessionCleanupError) as raised:
+        async with aclosing(downloader.get_file(_document_file_id(), len(payload))) as stream:
+            async for _chunk in stream:
+                pass
+    assert raised.value is cleanup_err
+    assert not downloader.get_file_semaphore.locked()
+
+
+async def test_diverse_media_endpoints_spreads_prod_before_media_and_respects_disable() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    app = Client("diverse", api_id=1, api_hash="0" * 32, in_memory=True)
+    app.storage = SimpleNamespace(test_mode=AsyncMock(return_value=False))
+    app._Client__config = raw.types.Config(  # type: ignore[attr-defined]
+        date=1,
+        expires=2,
+        test_mode=False,
+        this_dc=5,
+        dc_options=[
+            raw.types.DcOption(id=5, ip_address="149.154.171.255", port=443, media_only=True),
+            raw.types.DcOption(id=5, ip_address="91.108.56.157", port=443, media_only=False),
+            raw.types.DcOption(id=5, ip_address="2001:b28:f23f:f005::a", port=443, ipv6=True),
+            raw.types.DcOption(id=5, ip_address="149.154.171.99", port=443, cdn=True),
+        ],
+        dc_txt_domain_name="apv3.stel.com",
+        chat_size_max=200,
+        megagroup_size_max=200000,
+        forwarded_count_max=100,
+        online_update_period_ms=210000,
+        offline_blur_timeout_ms=5000,
+        offline_idle_timeout_ms=30000,
+        online_cloud_timeout_ms=300000,
+        notify_cloud_delay_ms=30000,
+        notify_default_delay_ms=150000,
+        push_chat_period_ms=60000,
+        push_chat_limit=2,
+        edit_time_limit=172800,
+        revoke_time_limit=172800,
+        revoke_pm_time_limit=172800,
+        rating_e_decay=2419200,
+        stickers_recent_limit=30,
+        channels_read_media_period=604800,
+        call_receive_timeout_ms=20000,
+        call_ring_timeout_ms=90000,
+        call_connect_timeout_ms=30000,
+        call_packet_timeout_ms=10000,
+        me_url_prefix="https://t.me/",
+        caption_length_max=1024,
+        message_length_max=4096,
+        webfile_dc_id=4,
+    )
+
+    # 1 extra for download: picks prod0 distinct from primary media_only.
+    dl_eps = await app._get_diverse_media_endpoints(5, ("149.154.171.255", 443), 1)
+    assert dl_eps == [("91.108.56.157", 443)]
+
+    # 3 extras for upload with max_prod=2, prefer_prod_offset=1: avoids DL's prod0,
+    # keeps total prod sockets <= 4 (app.session + DL prod0 + 2 UL prod), puts 3rd on media_only.
+    ul_eps = await app._get_diverse_media_endpoints(
+        5, ("149.154.171.255", 443), 3, max_prod=2, prefer_prod_offset=1
+    )
+    assert ul_eps == [
+        ("91.108.56.130", 443),
+        ("149.154.171.5", 443),
+        ("149.154.171.255", 443),
+    ]
+
+    # Operator override disables endpoint spreading cleanly.
+    app.big_file_diverse_endpoints = False
+    assert await app._get_diverse_media_endpoints(5, ("149.154.171.255", 443), 3) == []
+
+
+async def test_big_file_download_coordinates_shared_media_flood_wait_across_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = b"f" * (18 * _CHUNK_SIZE)
+    sleep_calls: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
+        downloader._media_flood_wait_until.clear()
+        await real_sleep(0)
+
+    monkeypatch.setattr("pyrogram.client.asyncio.sleep", fake_sleep)
+
+    class _PacedSession(_TrackedDownloadSession):
+        def __init__(self, client_ref, trigger_offset: int | None = None) -> None:
+            super().__init__(payload)
+            self.client_ref = client_ref
+            self.trigger_offset = trigger_offset
+            self.triggered = False
+
+        async def invoke(self, query, *, sleep_threshold: int = 0):
+            if self.trigger_offset is not None and query.offset == self.trigger_offset and not self.triggered:
+                self.triggered = True
+                # Simulate Session.invoke recording a shared FloodWait deadline for DC 2.
+                self.client_ref._media_flood_wait_until = {
+                    2: asyncio.get_running_loop().time() + 0.25
+                }
+            return await super().invoke(query, sleep_threshold=sleep_threshold)
+
+    primary = _PacedSession(None, trigger_offset=_CHUNK_SIZE)
+    extras: list[_PacedSession] = []
+
+    async def make_extra(_idx: int):
+        sess = _PacedSession(downloader)
+        extras.append(sess)
+        return sess
+
+    downloader = _MultiSessionDownloader(primary, make_extra)
+    primary.client_ref = downloader
+    downloader.big_file_download_sessions = 2
+
+    received = [chunk async for chunk in downloader.get_file(_document_file_id(), len(payload))]
+    assert b"".join(received) == payload
+    assert any(delay > 0 for delay in sleep_calls)
+    assert all(s.stops == 1 for s in extras)

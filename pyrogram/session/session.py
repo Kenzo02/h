@@ -1751,6 +1751,18 @@ class Session:
                     query_name,
                 )
 
+                if getattr(self, "is_media", False) and getattr(self, "client", None) is not None:
+                    dc_id = getattr(self, "dc_id", None)
+                    if dc_id is not None:
+                        deadlines = getattr(self.client, "_media_flood_wait_until", None)
+                        if not isinstance(deadlines, dict):
+                            deadlines = {}
+                            self.client._media_flood_wait_until = deadlines
+                        deadlines[dc_id] = max(
+                            deadlines.get(dc_id, 0.0),
+                            asyncio.get_running_loop().time() + amount,
+                        )
+
                 await asyncio.sleep(amount)
             except BadMsgNotification as e:
                 if scoped_publication or e.code not in BadMsgNotification.RESENDABLE_CODES:

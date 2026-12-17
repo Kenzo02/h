@@ -1151,3 +1151,154 @@ async def test_big_file_upload_extra_session_real_get_session_propagates_cleanup
         await cast("pyrogram.Client", client).save_file(TrackedFile(b"h" * (33 * _PART_SIZE)))
     assert raised.value is cleanup_err
     assert not client.save_file_semaphore.locked()
+
+
+@pytest.mark.asyncio
+async def test_save_file_stream_big_file_rechunks_1mib_across_multi_sessions() -> None:
+    payload = b"".join(bytes([i % 251]) * (2 * _PART_SIZE) for i in range(17)) + b"tail-123"
+    opened_extras: list[UploadMedia] = []
+    received_parts: dict[int, bytes] = {}
+
+    class RecordingUploadMedia(UploadMedia):
+        async def invoke(self, query, **kwargs):
+            received_parts[query.file_part] = query.bytes
+            self.saved_parts.append(query.file_part)
+            return True
+
+    primary = RecordingUploadMedia()
+
+    async def make_extra(_idx: int) -> RecordingUploadMedia:
+        sess = RecordingUploadMedia()
+        opened_extras.append(sess)
+        return sess
+
+    async def stream_chunks():
+        pos = 0
+        while pos < len(payload):
+            yield payload[pos : pos + 2 * _PART_SIZE]
+            pos += 2 * _PART_SIZE
+
+    client = _MultiSessionUploader(primary, make_extra)
+    client.big_file_upload_sessions = 4
+    result = await cast("pyrogram.Client", client).save_file_stream(
+        stream_chunks(), file_size=len(payload), file_name="streamed.mp4"
+    )
+
+    assert isinstance(result, raw.types.InputFileBig)
+    assert result.parts == 35
+    assert result.name == "streamed.mp4"
+    assert client.temp_calls == 3
+    assert all(s.stops == 1 for s in opened_extras)
+    assert primary.stops == 0
+    assert b"".join(received_parts[i] for i in range(35)) == payload
+    assert not client.save_file_semaphore.locked()
+
+
+@pytest.mark.asyncio
+async def test_save_file_stream_small_arbitrary_chunks_computes_exact_md5() -> None:
+    import hashlib
+
+    pieces = [b"a" * 300_000, b"", b"b" * 400_000, bytearray(b"c" * 400_000)]
+    payload = b"".join(bytes(p) for p in pieces)
+    received_parts: dict[int, bytes] = {}
+
+    class RecordingMedia(Media):
+        async def invoke(self, query, **kwargs):
+            received_parts[query.file_part] = query.bytes
+            self.saved_parts.append(query.file_part)
+            return True
+
+    async def gen():
+        for piece in pieces:
+            yield piece
+
+    client = uploader(RecordingMedia())
+    result = await client.save_file_stream(gen(), file_size=len(payload), file_name="small.bin")
+    assert isinstance(result, raw.types.InputFile)
+    assert result.parts == 3
+    assert result.md5_checksum == hashlib.md5(payload).hexdigest()
+    assert b"".join(received_parts[i] for i in range(3)) == payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["short", "overflow"])
+async def test_save_file_stream_rejects_byte_count_mismatch(mode: str) -> None:
+    expected = 33 * _PART_SIZE
+    opened_extras: list[UploadMedia] = []
+    primary = UploadMedia()
+
+    async def make_extra(_idx: int) -> UploadMedia:
+        sess = UploadMedia()
+        opened_extras.append(sess)
+        return sess
+
+    async def bad_stream():
+        if mode == "short":
+            yield b"x" * (expected - 10)
+        else:
+            yield b"x" * expected
+            yield b"extra"
+
+    client = _MultiSessionUploader(primary, make_extra)
+    client.big_file_upload_sessions = 2
+    with pytest.raises(ValueError):
+        await cast("pyrogram.Client", client).save_file_stream(bad_stream(), file_size=expected)
+    assert all(s.stops == 1 for s in opened_extras)
+    assert not client.save_file_semaphore.locked()
+
+
+@pytest.mark.asyncio
+async def test_save_file_stream_idle_wait_between_chunks_and_semaphore_timeout() -> None:
+    payload = b"p" * (2 * _PART_SIZE)
+    media = Media()
+    client = Uploader(media)
+    client.UPLOAD_STALL_TIMEOUT = 0.03
+
+    async def paused_stream():
+        yield payload[:_PART_SIZE]
+        # Longer than UPLOAD_STALL_TIMEOUT while 0 parts are in flight.
+        await asyncio.sleep(0.08)
+        yield payload[_PART_SIZE:]
+
+    result = await cast("pyrogram.Client", client).save_file_stream(
+        paused_stream(), file_size=len(payload), file_name="paused.bin"
+    )
+    assert isinstance(result, raw.types.InputFile)
+    assert sorted(media.saved_parts) == [0, 1]
+
+    # Contended save_file_semaphore respects semaphore_timeout cleanly without blocking.
+    await client.save_file_semaphore.acquire()
+    try:
+        async def unused():
+            yield payload
+
+        with pytest.raises(asyncio.TimeoutError):
+            await cast("pyrogram.Client", client).save_file_stream(
+                unused(), file_size=len(payload), semaphore_timeout=0.02
+            )
+    finally:
+        client.save_file_semaphore.release()
+    assert not client.save_file_semaphore.locked()
+
+
+@pytest.mark.asyncio
+async def test_save_file_stream_does_not_leak_semaphore_permit_on_timeout_race() -> None:
+    """Verify Python 3.10 wait_for timeout/release race releases the acquired permit."""
+    client = Uploader(Media())
+    await client.save_file_semaphore.acquire()
+
+    async def unused():
+        yield b"x" * _PART_SIZE
+
+    task = asyncio.create_task(
+        cast("pyrogram.Client", client).save_file_stream(
+            unused(), file_size=_PART_SIZE, semaphore_timeout=0.0
+        )
+    )
+    # Release on the same event loop tick as a 0s wait_for timeout.
+    client.save_file_semaphore.release()
+    try:
+        await task
+    except asyncio.TimeoutError:
+        pass
+    assert not client.save_file_semaphore.locked()

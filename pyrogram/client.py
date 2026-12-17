@@ -62,6 +62,8 @@ from pyrogram.errors import (
     BadRequest,
     CDNFileHashMismatch,
     ChannelPrivate,
+    FloodPremiumWait,
+    FloodWait,
     PersistentTimestampInvalid,
     PersistentTimestampOutdated,
     SessionPasswordNeeded,
@@ -102,6 +104,8 @@ if TYPE_CHECKING:
     from pyrogram.connection import Proxy
 
 log = logging.getLogger(__name__)
+BIG_FILE_DOWNLOAD_MULTI_SESSION_MIN_BYTES = 16 * 1024 * 1024
+MAX_BIG_FILE_DOWNLOAD_SESSIONS = 4
 
 
 def _plugin_handlers(target: Any) -> Sequence[tuple[Handler, int]] | None:
@@ -1732,32 +1736,280 @@ class Client(Methods):
             try:
                 session = await self.get_session(dc_id, is_media=True)
 
-                async def fetch_part(part_offset: int):
-                    return await session.invoke(
-                        raw.functions.upload.GetFile(
-                            location=location, offset=part_offset, limit=chunk_size
-                        ),
-                        sleep_threshold=30,
+                async def fetch_part(
+                    part_offset: int,
+                    part_session: Session | None = None,
+                    *,
+                    fast_failover: bool = False,
+                ):
+                    target_session = session if part_session is None else part_session
+                    query = raw.functions.upload.GetFile(
+                        location=location, offset=part_offset, limit=chunk_size
                     )
+                    if fast_failover and isinstance(target_session, Session):
+                        return await target_session.invoke(
+                            query, retries=2, sleep_threshold=30
+                        )
+                    return await target_session.invoke(query, sleep_threshold=30)
 
                 r = await fetch_part(offset_bytes)
 
                 if isinstance(r, raw.types.upload.File):
-                    # Keep eight requests at most, and deliver their results in offset order.
+                    # Keep bounded requests in flight and deliver their results in offset order.
                     prefetch_end = offset_bytes + total * chunk_size
                     if file_size:
                         prefetch_end = min(prefetch_end, file_size)
                     next_offset = offset_bytes + chunk_size
-                    pending = deque()
+                    pending: deque[asyncio.Task] = deque()
+                    extra_sessions: list[Session] = []
+                    dead_sessions: set[Session] = set()
+                    aborted = False
+                    loop = asyncio.get_running_loop()
+
+                    try:
+                        configured_sessions = max(
+                            1,
+                            min(
+                                MAX_BIG_FILE_DOWNLOAD_SESSIONS,
+                                int(getattr(self, "big_file_download_sessions", 1)),
+                            ),
+                        )
+                    except (TypeError, ValueError):
+                        configured_sessions = 1
+
+                    first_finished = len(r.bytes) < chunk_size or current + 1 >= total
+                    if (
+                        not first_finished
+                        and configured_sessions > 1
+                        and file_size >= BIG_FILE_DOWNLOAD_MULTI_SESSION_MIN_BYTES
+                        and (prefetch_end - offset_bytes)
+                        >= BIG_FILE_DOWNLOAD_MULTI_SESSION_MIN_BYTES
+                    ):
+                        primary_ep = (
+                            (session.server_address, session.port)
+                            if getattr(session, "server_address", None)
+                            and getattr(session, "port", None)
+                            else None
+                        )
+                        diverse_getter = getattr(self, "_get_diverse_media_endpoints", None)
+                        extra_endpoints = (
+                            await diverse_getter(dc_id, primary_ep, configured_sessions - 1)
+                            if callable(diverse_getter)
+                            else []
+                        )
+
+                        async def _open_extra_session(
+                            endpoint: tuple[str, int] | None,
+                        ) -> None:
+                            open_kwargs: dict[str, Any] = {
+                                "is_media": True,
+                                "temporary": True,
+                                "export_authorization": False,
+                                "_upload_fallback": True,
+                            }
+                            if endpoint is not None:
+                                open_kwargs["server_address"] = endpoint[0]
+                                open_kwargs["port"] = endpoint[1]
+                            extra = await self.get_session(dc_id, **open_kwargs)
+                            extra_sessions.append(extra)
+
+                        opener_tasks = [
+                            asyncio.create_task(
+                                _open_extra_session(
+                                    extra_endpoints[idx] if idx < len(extra_endpoints) else None
+                                )
+                            )
+                            for idx in range(configured_sessions - 1)
+                        ]
+                        try:
+                            open_results = await asyncio.gather(
+                                *opener_tasks, return_exceptions=True
+                            )
+                        except BaseException:
+                            for task in opener_tasks:
+                                if not task.done():
+                                    task.cancel()
+
+                            async def _cleanup_openers() -> None:
+                                results = await asyncio.gather(
+                                    *opener_tasks, return_exceptions=True
+                                )
+                                stop_results = (
+                                    await asyncio.gather(
+                                        *(extra.stop() for extra in list(extra_sessions)),
+                                        return_exceptions=True,
+                                    )
+                                    if extra_sessions
+                                    else []
+                                )
+                                cleanup_err: BaseException | None = None
+                                for err in stop_results:
+                                    if isinstance(err, BaseException) and (
+                                        cleanup_err is None
+                                        or isinstance(err, SessionCleanupError)
+                                    ):
+                                        cleanup_err = err
+                                for result in results:
+                                    if isinstance(result, SessionCleanupError):
+                                        raise result
+                                if cleanup_err is not None:
+                                    raise cleanup_err
+
+                            await _finish_cleanup(_cleanup_openers(), preserve_failure=True)
+                            raise
+
+                        cleanup_failure: SessionCleanupError | None = None
+                        fatal_open_err: BaseException | None = None
+                        for result in open_results:
+                            if isinstance(result, SessionCleanupError):
+                                cleanup_failure = result
+                            elif isinstance(result, Exception):
+                                log.warning(
+                                    "[%s] Optional big-file download session failed to start (%s); "
+                                    "continuing with %d session(s)",
+                                    getattr(self, "name", "client"),
+                                    type(result).__name__,
+                                    1 + len(extra_sessions),
+                                )
+                            elif isinstance(result, BaseException):
+                                if fatal_open_err is None:
+                                    fatal_open_err = result
+                        if cleanup_failure is not None or fatal_open_err is not None:
+                            async def _cleanup_opened_on_err() -> None:
+                                stop_results = (
+                                    await asyncio.gather(
+                                        *(extra.stop() for extra in list(extra_sessions)),
+                                        return_exceptions=True,
+                                    )
+                                    if extra_sessions
+                                    else []
+                                )
+                                for err in stop_results:
+                                    if isinstance(err, SessionCleanupError):
+                                        raise err
+
+                            await _finish_cleanup(
+                                _cleanup_opened_on_err(), preserve_failure=True
+                            )
+                            if cleanup_failure is not None:
+                                raise cleanup_failure
+                            assert fatal_open_err is not None
+                            raise fatal_open_err
+
+                    active_sessions = [session, *extra_sessions]
+                    in_flight: dict[Session, int] = {s: 0 for s in active_sessions}
+
+                    def _live_sessions() -> list[Session]:
+                        return [s for s in active_sessions if s not in dead_sessions]
+
+                    def _select_live_session(preferred: Session | None = None) -> Session | None:
+                        if preferred is not None and preferred not in dead_sessions:
+                            return preferred
+                        live = _live_sessions()
+                        if not live:
+                            return None
+                        return min(live, key=lambda s: (in_flight.get(s, 0), s is not session))
+
+                    async def _await_coordinated_flood_wait() -> None:
+                        while not aborted:
+                            client_deadlines = getattr(self, "_media_flood_wait_until", None)
+                            shared_until = (
+                                float(client_deadlines.get(dc_id, 0.0))
+                                if isinstance(client_deadlines, dict)
+                                else 0.0
+                            )
+                            remaining = shared_until - loop.time()
+                            if remaining <= 0:
+                                return
+                            await asyncio.sleep(remaining)
+
+                    async def fetch_part_resilient(
+                        part_offset: int,
+                        preferred: Session | None = None,
+                        *,
+                        precounted: bool = False,
+                    ):
+                        nonlocal aborted
+                        held_session: Session | None = preferred if precounted else None
+                        try:
+                            if len(active_sessions) == 1:
+                                try:
+                                    return await fetch_part(part_offset, session)
+                                except BaseException:
+                                    aborted = True
+                                    raise
+                            part_session = _select_live_session(preferred)
+                            if part_session is None:
+                                aborted = True
+                                raise ConnectionError("All download sessions failed")
+                            if part_session is not held_session:
+                                if held_session is not None:
+                                    in_flight[held_session] = max(
+                                        0, in_flight.get(held_session, 1) - 1
+                                    )
+                                in_flight[part_session] = in_flight.get(part_session, 0) + 1
+                                held_session = part_session
+                            while True:
+                                await _await_coordinated_flood_wait()
+                                try:
+                                    live_count = len(_live_sessions())
+                                    return await fetch_part(
+                                        part_offset,
+                                        part_session,
+                                        fast_failover=(
+                                            live_count > 1 and part_session is not session
+                                        ),
+                                    )
+                                except (FloodWait, FloodPremiumWait):
+                                    aborted = True
+                                    raise
+                                except (ConnectionError, TimeoutError):
+                                    dead_sessions.add(part_session)
+                                    if aborted:
+                                        raise
+                                    replacement = _select_live_session(session)
+                                    if replacement is None:
+                                        aborted = True
+                                        raise
+                                    if held_session is not None:
+                                        in_flight[held_session] = max(
+                                            0, in_flight.get(held_session, 1) - 1
+                                        )
+                                    in_flight[replacement] = in_flight.get(replacement, 0) + 1
+                                    held_session = replacement
+                                    part_session = replacement
+                                except BaseException:
+                                    aborted = True
+                                    raise
+                        finally:
+                            if held_session is not None:
+                                in_flight[held_session] = max(
+                                    0, in_flight.get(held_session, 1) - 1
+                                )
 
                     try:
                         while True:
                             chunk = r.bytes
                             finished = len(chunk) < chunk_size or current + 1 >= total
 
-                            if not finished:
-                                while len(pending) < 8 and next_offset < prefetch_end:
-                                    pending.append(asyncio.create_task(fetch_part(next_offset)))
+                            if not finished and not aborted:
+                                live_sessions = _live_sessions() or active_sessions
+                                max_pending = min(16, 8 * len(live_sessions))
+                                while len(pending) < max_pending and next_offset < prefetch_end:
+                                    target_session = _select_live_session() or session
+                                    in_flight[target_session] = in_flight.get(target_session, 0) + 1
+                                    try:
+                                        task = asyncio.create_task(
+                                            fetch_part_resilient(
+                                                next_offset, target_session, precounted=True
+                                            )
+                                        )
+                                    except BaseException:
+                                        in_flight[target_session] = max(
+                                            0, in_flight.get(target_session, 1) - 1
+                                        )
+                                        raise
+                                    pending.append(task)
                                     next_offset += chunk_size
 
                             yield chunk
@@ -1789,13 +2041,42 @@ class Client(Methods):
                             r = (
                                 await pending.popleft()
                                 if pending
-                                else await fetch_part(offset_bytes)
+                                else await fetch_part_resilient(offset_bytes, session)
                             )
                     finally:
-                        if pending:
-                            for task in pending:
-                                task.cancel()
-                            await asyncio.gather(*pending, return_exceptions=True)
+                        aborted = True
+                        if pending or extra_sessions:
+                            async def _cleanup_download() -> None:
+                                pending_results: list[Any] = []
+                                if pending:
+                                    for task in pending:
+                                        if not task.done():
+                                            task.cancel()
+                                    pending_results = await asyncio.gather(
+                                        *pending, return_exceptions=True
+                                    )
+                                stop_results = (
+                                    await asyncio.gather(
+                                        *(extra.stop() for extra in list(extra_sessions)),
+                                        return_exceptions=True,
+                                    )
+                                    if extra_sessions
+                                    else []
+                                )
+                                cleanup_err: BaseException | None = None
+                                for err in stop_results:
+                                    if isinstance(err, BaseException) and (
+                                        cleanup_err is None
+                                        or isinstance(err, SessionCleanupError)
+                                    ):
+                                        cleanup_err = err
+                                for result in pending_results:
+                                    if isinstance(result, SessionCleanupError):
+                                        raise result
+                                if cleanup_err is not None:
+                                    raise cleanup_err
+
+                            await _finish_cleanup(_cleanup_download(), preserve_failure=True)
 
                 elif isinstance(r, raw.types.upload.FileCdnRedirect):
                     cdn_session = await self.get_session(dc_id, is_cdn=True, temporary=True)
@@ -2158,6 +2439,102 @@ class Client(Methods):
                         raise
                     raise cleanup_error from error
             raise
+
+    async def _get_diverse_media_endpoints(
+        self,
+        dc_id: int,
+        primary_endpoint: tuple[str, int] | None,
+        count: int,
+        *,
+        max_prod: int | None = None,
+        prefer_prod_offset: int = 0,
+    ) -> list[tuple[str, int]]:
+        """Return distinct provider-advertised endpoints for extra big-file media sessions."""
+        if count <= 0 or not getattr(self, "big_file_diverse_endpoints", True):
+            return []
+        config = getattr(self, "_Client__config", None)
+        if config is None:
+            invoke = getattr(self, "invoke", None)
+            if not callable(invoke):
+                return []
+            try:
+                config = await invoke(
+                    raw.functions.help.GetConfig(), retries=1, sleep_threshold=0, retry_delay=0
+                )
+                self.__config = config
+            except Exception:
+                return []
+        storage = getattr(self, "storage", None)
+        test_mode_fn = getattr(storage, "test_mode", None)
+        if not callable(test_mode_fn):
+            return []
+        try:
+            test_mode = bool(await test_mode_fn())
+        except Exception:
+            return []
+        if bool(getattr(config, "test_mode", False)) != test_mode:
+            return []
+
+        ipv6 = bool(getattr(self, "ipv6", False))
+        prod_candidates: list[tuple[str, int]] = []
+        media_candidates: list[tuple[str, int]] = []
+        seen: set[tuple[str, int]] = set()
+        if primary_endpoint is not None:
+            seen.add(primary_endpoint)
+
+        for option in getattr(config, "dc_options", ()) or ():
+            if (
+                option.id != dc_id
+                or bool(option.ipv6) != ipv6
+                or option.cdn
+                or option.tcpo_only
+            ):
+                continue
+            ep = (option.ip_address, option.port)
+            if ep in seen:
+                continue
+            seen.add(ep)
+            if option.media_only:
+                media_candidates.append(ep)
+            else:
+                prod_candidates.append(ep)
+
+        if not test_mode and not ipv6:
+            for option in static_dc_options(dc_id):
+                ep = (option.ip_address, option.port)
+                if ep not in seen:
+                    seen.add(ep)
+                    prod_candidates.append(ep)
+
+        if prefer_prod_offset > 0 and len(prod_candidates) > prefer_prod_offset:
+            offset = prefer_prod_offset % len(prod_candidates)
+            prod_candidates = prod_candidates[offset:] + prod_candidates[:offset]
+
+        selected_prod = (
+            prod_candidates[: max(0, max_prod)] if max_prod is not None else prod_candidates
+        )
+        # Keep prod connections strictly bounded (<=4 including app.session + DL extra)
+        # by placing any remaining upload slots back on media_only endpoints.
+        selected_media = list(media_candidates)
+        if max_prod is not None and primary_endpoint is not None and primary_endpoint not in selected_media:
+            selected_media.append(primary_endpoint)
+
+        result: list[tuple[str, int]] = []
+        for ep in selected_prod:
+            if len(result) >= count:
+                break
+            result.append(ep)
+        if selected_media:
+            idx = 0
+            while len(result) < count:
+                result.append(selected_media[idx % len(selected_media)])
+                idx += 1
+        elif selected_prod:
+            idx = 0
+            while len(result) < count:
+                result.append(selected_prod[idx % len(selected_prod)])
+                idx += 1
+        return result
 
     async def _get_upload_fallback_session(
         self, dc_id: int, failed_session: Session
