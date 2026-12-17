@@ -210,3 +210,81 @@ def test_an_entity_offset_still_indexes_the_text_that_entity_marks() -> None:
     text = Str("😀 bold").init([entity])
 
     assert text[entity.offset : entity.offset + entity.length] == "bold"
+
+
+@pytest.mark.asyncio
+async def test_reply_fetch_suppresses_peer_id_invalid_and_keeps_message() -> None:
+    from unittest.mock import AsyncMock
+    from pyrogram.errors import FloodWait, PeerIdInvalid
+
+    cli = client()
+    cli.fetch_replies = True
+    cli.get_messages = AsyncMock(side_effect=PeerIdInvalid())
+    raw_msg = raw.types.Message(
+        id=2,
+        peer_id=raw.types.PeerChannel(channel_id=CHANNEL_ID),
+        date=DATE,
+        message="cross-chat reply",
+        entities=[],
+        restriction_reason=[],
+        reply_to=raw.types.MessageReplyHeader(
+            reply_to_msg_id=99,
+            reply_to_peer_id=raw.types.PeerChannel(channel_id=2000000000),
+        ),
+    )
+
+    parsed = await types.Message._parse(
+        cli, raw_msg, users={}, chats={CHANNEL_ID: monoforum_chat()}, replies=1
+    )
+
+    assert parsed.id == 2
+    assert parsed.reply_to_message_id == 99
+    assert parsed.reply_to_message is None
+    cli.get_messages.assert_awaited_once()
+
+    # Provider rate limits must still propagate instead of being silently swallowed.
+    cli.get_messages = AsyncMock(side_effect=FloodWait(5))
+    with pytest.raises(FloodWait):
+        await types.Message._parse(
+            cli, raw_msg, users={}, chats={CHANNEL_ID: monoforum_chat()}, replies=1
+        )
+
+
+@pytest.mark.asyncio
+async def test_parse_messages_cross_chat_reply_suppresses_peer_id_invalid() -> None:
+    from unittest.mock import AsyncMock
+    from pyrogram import utils
+    from pyrogram.errors import FloodWait, PeerIdInvalid
+
+    cli = client()
+    cli.get_messages = AsyncMock(side_effect=PeerIdInvalid())
+    raw_msg = raw.types.Message(
+        id=3,
+        peer_id=raw.types.PeerChannel(channel_id=CHANNEL_ID),
+        date=DATE,
+        message="cross-chat reply in bulk parse",
+        entities=[],
+        restriction_reason=[],
+        reply_to=raw.types.MessageReplyHeader(
+            reply_to_msg_id=101,
+            reply_to_peer_id=raw.types.PeerChannel(channel_id=2000000001),
+        ),
+    )
+    bundle = raw.types.messages.ChannelMessages(
+        pts=1,
+        count=1,
+        messages=[raw_msg],
+        topics=[],
+        chats=[monoforum_chat()],
+        users=[],
+    )
+
+    parsed_list = await utils.parse_messages(cli, bundle, replies=1)
+    assert len(parsed_list) == 1
+    assert parsed_list[0].id == 3
+    assert parsed_list[0].reply_to_message is None
+    cli.get_messages.assert_awaited_once()
+
+    cli.get_messages = AsyncMock(side_effect=FloodWait(7))
+    with pytest.raises(FloodWait):
+        await utils.parse_messages(cli, bundle, replies=1)

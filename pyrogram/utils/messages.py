@@ -20,6 +20,7 @@
 
 from __future__ import annotations as _annotations
 
+import contextlib
 import pyrogram
 from pyrogram import enums, raw, types
 
@@ -98,15 +99,22 @@ async def parse_messages(
                     )
                 else:
                     for reply_header in messages_with_replies.values():
-                        reply_messages.append(
-                            await client.get_messages(
+                        reply_msg = None
+                        with contextlib.suppress(
+                            pyrogram.errors.ChannelPrivate,
+                            pyrogram.errors.ChannelInvalid,
+                            pyrogram.errors.MessageIdsEmpty,
+                            pyrogram.errors.PeerIdInvalid,
+                        ):
+                            reply_msg = await client.get_messages(
                                 chat_id=get_peer_id(reply_header.reply_to_peer_id)
                                 if getattr(reply_header, "reply_to_peer_id", None)
                                 else chat_id,
                                 message_ids=reply_header.reply_to_msg_id,
                                 replies=replies - 1,
                             )
-                        )
+                        if reply_msg is not None:
+                            reply_messages.append(reply_msg)
 
                 for message in parsed_messages:
                     reply_to = messages_with_replies.get(message.id, None)
