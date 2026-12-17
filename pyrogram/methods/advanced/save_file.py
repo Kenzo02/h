@@ -41,6 +41,8 @@ if TYPE_CHECKING:
     from pyrogram._typing import PathType
 
 log = logging.getLogger(__name__)
+BIG_FILE_MULTI_SESSION_MIN_BYTES = 16 * 1024 * 1024
+MAX_BIG_FILE_UPLOAD_SESSIONS = 4
 
 
 class SaveFile:
@@ -162,14 +164,34 @@ class SaveFile:
             fallback_session = None
             fallback_attempted = False
             fallback_lock = asyncio.Lock()
+            extra_sessions: list = []
+            dead_sessions: set = set()
             loop = asyncio.get_running_loop()
             last_progress = loop.time()
             flood_wait_until = last_progress
             progress_event = asyncio.Event()
             finished = False
 
-            async def worker(session):
+            def _select_live_session_locked(preferred):
+                if preferred is session:
+                    if fallback_session is not None and fallback_session not in dead_sessions:
+                        return fallback_session
+                    if session not in dead_sessions:
+                        return session
+                elif preferred not in dead_sessions:
+                    return preferred
+                elif fallback_session is not None and fallback_session not in dead_sessions:
+                    return fallback_session
+                elif session not in dead_sessions:
+                    return session
+                for candidate in extra_sessions:
+                    if candidate not in dead_sessions:
+                        return candidate
+                return None
+
+            async def worker(assigned_session):
                 nonlocal fallback_session, fallback_attempted, last_progress, flood_wait_until
+                worker_waited_until = 0.0
                 while not finished:
                     data = await queue.get()
 
@@ -177,8 +199,18 @@ class SaveFile:
                         return
 
                     async with fallback_lock:
-                        part_session = fallback_session or session
+                        part_session = _select_live_session_locked(assigned_session)
+                        if part_session is None:
+                            raise ConnectionError("All upload sessions failed")
                     while not finished:
+                        target_wait_until = flood_wait_until
+                        if target_wait_until > worker_waited_until:
+                            wait_remaining = target_wait_until - loop.time()
+                            worker_waited_until = target_wait_until
+                            if wait_remaining > 0:
+                                await asyncio.sleep(wait_remaining)
+                                if finished:
+                                    return
                         try:
                             # Upload parts are hidden and addressed by `file_id` and part index.
                             # Keep native retries local, without replaying any publication helper.
@@ -196,21 +228,23 @@ class SaveFile:
                                 f"[{self.name}] Waiting for {seconds} seconds before continuing "
                                 f"(required by {type(data).__name__} in save_file worker)"
                             )
-                            flood_wait_until = max(flood_wait_until, loop.time() + seconds)
+                            target_until = loop.time() + seconds
+                            flood_wait_until = max(flood_wait_until, target_until)
+                            worker_waited_until = max(worker_waited_until, flood_wait_until)
                             progress_event.set()
                             await asyncio.sleep(seconds)
                         except (ConnectionError, TimeoutError):
-                            if part_session is fallback_session:
-                                raise
                             async with fallback_lock:
-                                if not fallback_attempted:
+                                dead_sessions.add(part_session)
+                                if part_session is session and not fallback_attempted:
                                     fallback_attempted = True
                                     fallback_session = await self._get_upload_fallback_session(
                                         dc_id, session
                                     )
-                                if fallback_session is None:
+                                replacement = _select_live_session_locked(session)
+                                if replacement is None:
                                     raise
-                                part_session = fallback_session
+                                part_session = replacement
                         except Exception as e:
                             log.exception(e)
                             raise
@@ -261,9 +295,89 @@ class SaveFile:
                 dc_id = await self.storage.dc_id()
 
                 session = await self.get_session(dc_id, is_media=True)
-                queue = asyncio.Queue(1)
+                try:
+                    configured_sessions = max(
+                        1,
+                        min(
+                            MAX_BIG_FILE_UPLOAD_SESSIONS,
+                            int(getattr(self, "big_file_upload_sessions", 1)),
+                        ),
+                    )
+                except (TypeError, ValueError):
+                    configured_sessions = 1
+                if (
+                    is_big
+                    and not is_missing_part
+                    and file_size >= BIG_FILE_MULTI_SESSION_MIN_BYTES
+                    and configured_sessions > 1
+                ):
+                    async def _open_extra_session() -> None:
+                        extra = await self.get_session(
+                            dc_id,
+                            is_media=True,
+                            temporary=True,
+                            export_authorization=False,
+                            _upload_fallback=True,
+                        )
+                        extra_sessions.append(extra)
+
+                    opener_tasks = [
+                        asyncio.create_task(_open_extra_session())
+                        for _ in range(configured_sessions - 1)
+                    ]
+                    try:
+                        open_results = await asyncio.gather(*opener_tasks, return_exceptions=True)
+                    except BaseException:
+                        for task in opener_tasks:
+                            if not task.done():
+                                task.cancel()
+
+                        async def _cleanup_openers() -> None:
+                            results = await asyncio.gather(*opener_tasks, return_exceptions=True)
+                            cleanup_err: BaseException | None = None
+                            for extra in list(extra_sessions):
+                                try:
+                                    await extra.stop()
+                                except BaseException as err:
+                                    if cleanup_err is None or isinstance(err, SessionCleanupError):
+                                        cleanup_err = err
+                            for result in results:
+                                if isinstance(result, SessionCleanupError):
+                                    raise result
+                            if cleanup_err is not None:
+                                raise cleanup_err
+
+                        await _finish_cleanup(_cleanup_openers(), preserve_failure=True)
+                        raise
+
+                    cleanup_failure: SessionCleanupError | None = None
+                    for result in open_results:
+                        if isinstance(result, SessionCleanupError):
+                            cleanup_failure = result
+                        elif isinstance(result, Exception):
+                            log.warning(
+                                "[%s] Optional big-file upload session failed to start (%s); "
+                                "continuing with %d session(s)",
+                                self.name,
+                                type(result).__name__,
+                                1 + len(extra_sessions),
+                            )
+                    if cleanup_failure is not None:
+                        async def _cleanup_opened_on_err() -> None:
+                            for extra in list(extra_sessions):
+                                await extra.stop()
+
+                        await _finish_cleanup(_cleanup_opened_on_err(), preserve_failure=True)
+                        raise cleanup_failure
+
+                active_sessions = [session, *extra_sessions]
+                queue = asyncio.Queue(len(active_sessions))
                 last_progress = loop.time()
-                workers = [asyncio.create_task(worker(session)) for _ in range(workers_count)]
+                workers = [
+                    asyncio.create_task(worker(upload_session))
+                    for upload_session in active_sessions
+                    for _ in range(workers_count)
+                ]
                 callback_future = None
 
                 async def produce() -> None:
@@ -370,11 +484,24 @@ class SaveFile:
                         await asyncio.gather(group, return_exceptions=True)
                         if callback_future is not None:
                             await asyncio.gather(callback_future, return_exceptions=True)
+                        cleanup_err: BaseException | None = None
+                        for extra in list(extra_sessions):
+                            try:
+                                await extra.stop()
+                            except BaseException as err:
+                                if cleanup_err is None or isinstance(err, SessionCleanupError):
+                                    cleanup_err = err
                         if fallback_session is not None:
-                            await fallback_session.stop()
+                            try:
+                                await fallback_session.stop()
+                            except BaseException as err:
+                                if cleanup_err is None or isinstance(err, SessionCleanupError):
+                                    cleanup_err = err
                         for result in results:
                             if isinstance(result, SessionCleanupError):
                                 raise result
+                        if cleanup_err is not None:
+                            raise cleanup_err
 
                     await _finish_cleanup(cleanup(), preserve_failure=True)
             finally:

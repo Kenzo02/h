@@ -917,3 +917,237 @@ async def test_small_file_upload_workers_pipelines_parts_and_preserves_md5() -> 
     assert peak_in_flight == 4
     assert sorted(media.saved_parts) == [0, 1, 2, 3, 4]
     assert result.md5_checksum == hashlib.md5(payload).hexdigest()
+
+
+class _MultiSessionUploader(Uploader):
+    def __init__(self, primary: Media, extra_factory) -> None:
+        super().__init__(primary)
+        self.extra_factory = extra_factory
+        self.temp_calls = 0
+
+    async def get_session(
+        self,
+        dc_id: int,
+        *,
+        is_media: bool = False,
+        temporary: bool = False,
+        export_authorization: bool = True,
+        _upload_fallback: bool = False,
+    ) -> Media:
+        if temporary:
+            assert _upload_fallback is True
+            self.temp_calls += 1
+            return await self.extra_factory(self.temp_calls)
+        return self.media
+
+
+@pytest.mark.asyncio
+async def test_big_file_upload_sessions_uses_parallel_temp_sessions_and_stops_all() -> None:
+    payload = b"b" * (33 * _PART_SIZE)  # 16.5 MiB (>= 16 MiB threshold)
+    fp = TrackedFile(payload)
+    in_flight = 0
+    peak_in_flight = 0
+    opened_extras: list[UploadMedia] = []
+
+    class ConcurrentUploadMedia(UploadMedia):
+        async def invoke(self, query, **kwargs):
+            nonlocal in_flight, peak_in_flight
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.01)
+                self.saved_parts.append(query.file_part)
+                return True
+            finally:
+                in_flight -= 1
+
+    primary = ConcurrentUploadMedia()
+
+    async def make_extra(_idx: int) -> ConcurrentUploadMedia:
+        sess = ConcurrentUploadMedia()
+        opened_extras.append(sess)
+        return sess
+
+    client = _MultiSessionUploader(primary, make_extra)
+    client.big_file_upload_sessions = 4
+    result = await cast("pyrogram.Client", client).save_file(fp)
+
+    assert isinstance(result, raw.types.InputFileBig)
+    assert result.parts == 33
+    assert client.temp_calls == 3
+    assert len(opened_extras) == 3
+    assert peak_in_flight > 4
+    all_parts = primary.saved_parts + [p for s in opened_extras for p in s.saved_parts]
+    assert sorted(all_parts) == list(range(33))
+    assert primary.stops == 0
+    assert all(s.stops == 1 for s in opened_extras)
+    assert not client.save_file_semaphore.locked()
+
+
+@pytest.mark.asyncio
+async def test_big_file_upload_sessions_fails_open_on_start_error_and_mid_upload_drop() -> None:
+    payload = b"c" * (33 * _PART_SIZE)
+    fp = TrackedFile(payload)
+    opened_extras: list[UploadMedia] = []
+    dropped_once = False
+
+    class FlakyExtra(UploadMedia):
+        async def invoke(self, query, **kwargs):
+            nonlocal dropped_once
+            if not dropped_once:
+                dropped_once = True
+                raise ConnectionError("extra upload socket dropped")
+            self.saved_parts.append(query.file_part)
+            return True
+
+    primary = UploadMedia()
+
+    async def make_extra(idx: int) -> UploadMedia:
+        if idx == 1:
+            raise TimeoutError("optional temp session connect timeout")
+        sess = FlakyExtra()
+        opened_extras.append(sess)
+        return sess
+
+    client = _MultiSessionUploader(primary, make_extra)
+    client.big_file_upload_sessions = 3
+    result = await cast("pyrogram.Client", client).save_file(fp)
+
+    assert isinstance(result, raw.types.InputFileBig)
+    assert result.parts == 33
+    assert dropped_once is True
+    all_parts = primary.saved_parts + [p for s in opened_extras for p in s.saved_parts]
+    assert sorted(all_parts) == list(range(33))
+    assert primary.stops == 0
+    assert all(s.stops == 1 for s in opened_extras)
+
+
+@pytest.mark.asyncio
+async def test_big_file_upload_sessions_cancel_stops_all_extras_and_preserves_cleanup_error() -> None:
+    from pyrogram.session.session import SessionCleanupError
+
+    payload = b"d" * (33 * _PART_SIZE)
+    fp = TrackedFile(payload)
+    entered = asyncio.Event()
+    opened_extras: list[UploadMedia] = []
+    cleanup_err = SessionCleanupError("extra stop failed")
+
+    class BlockingMedia(UploadMedia):
+        def __init__(self, fail_stop: bool = False) -> None:
+            super().__init__()
+            self.fail_stop = fail_stop
+
+        async def invoke(self, query, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def stop(self) -> None:
+            self.stops += 1
+            if self.fail_stop:
+                raise cleanup_err
+
+    primary = BlockingMedia()
+
+    async def make_extra(idx: int) -> BlockingMedia:
+        sess = BlockingMedia(fail_stop=(idx == 1))
+        opened_extras.append(sess)
+        return sess
+
+    client = _MultiSessionUploader(primary, make_extra)
+    client.big_file_upload_sessions = 3
+    task = asyncio.create_task(cast("pyrogram.Client", client).save_file(fp))
+    await asyncio.wait_for(entered.wait(), 1.0)
+    task.cancel()
+    with pytest.raises(SessionCleanupError) as exc_info:
+        await asyncio.wait_for(task, 1.0)
+    assert exc_info.value is cleanup_err
+    assert len(opened_extras) == 2
+    assert all(s.stops == 1 for s in opened_extras)
+    assert primary.stops == 0
+    assert not client.save_file_semaphore.locked()
+
+
+@pytest.mark.asyncio
+async def test_big_file_upload_sessions_skipped_below_threshold_and_for_missing_part() -> None:
+    primary = UploadMedia()
+
+    async def should_not_open(_idx: int) -> UploadMedia:
+        raise AssertionError("temporary upload session should not be opened")
+
+    client = _MultiSessionUploader(primary, should_not_open)
+    client.big_file_upload_sessions = 4
+
+    # 10.5 MiB (is_big=True, below 16 MiB multi-session threshold)
+    below = TrackedFile(b"e" * (21 * _PART_SIZE))
+    res_below = await cast("pyrogram.Client", client).save_file(below)
+    assert isinstance(res_below, raw.types.InputFileBig)
+    assert client.temp_calls == 0
+
+    # 16.5 MiB single missing-part retry
+    above = TrackedFile(b"f" * (33 * _PART_SIZE))
+    res_missing = await cast("pyrogram.Client", client).save_file(above, file_id=_FILE_ID, file_part=2)
+    assert res_missing is None
+    assert client.temp_calls == 0
+
+    # Non-numeric / None big_file_upload_sessions degrades cleanly to 1 session without raising.
+    client.big_file_upload_sessions = None  # type: ignore[assignment]
+    res_none = await cast("pyrogram.Client", client).save_file(TrackedFile(b"g" * (33 * _PART_SIZE)))
+    assert isinstance(res_none, raw.types.InputFileBig)
+    assert client.temp_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_big_file_upload_extra_session_real_get_session_propagates_cleanup_error(monkeypatch) -> None:
+    """Real Client.get_session with _upload_fallback=True must propagate SessionCleanupError on start+stop failure."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from pyrogram.client import Client
+    from pyrogram.session.session import SessionCleanupError
+
+    cleanup_err = SessionCleanupError("temp extra session stop failed")
+    primary = UploadMedia()
+    primary.auth_key = b"\x00" * 256  # type: ignore[attr-defined]
+    primary.server_address = "149.154.167.50"  # type: ignore[attr-defined]
+    primary.port = 443  # type: ignore[attr-defined]
+
+    class BrokenTempSession:
+        def __init__(self, *args, **kwargs) -> None:
+            self.state = SimpleNamespace(name="STARTING")
+            self.restart_task = None
+            self.server_address = "149.154.167.50"
+            self.port = 443
+            self._upload_fallback = False
+            self._initial_start_owner = None
+
+        async def start(self) -> None:
+            assert self._upload_fallback is True
+            raise ConnectionError("handshake failed")
+
+        async def stop(self) -> None:
+            raise cleanup_err
+
+    monkeypatch.setattr("pyrogram.client.Session", BrokenTempSession)
+
+    class RealGetSessionUploader(Uploader):
+        def __init__(self) -> None:
+            super().__init__(primary)
+            self.ipv6 = False
+            self.proxy = None
+            self.session = primary
+            self.sessions = {2: primary}
+            self.media_sessions = {2: primary}
+            self.business_connections: dict[str, int] = {}
+            self.storage.test_mode = AsyncMock(return_value=False)  # type: ignore[attr-defined]
+
+        async def get_dc_option(self, dc_id=None, is_media=False, is_cdn=False, ipv6=False):
+            return SimpleNamespace(ip_address="149.154.167.50", port=443)
+
+        async def get_session(self, *args, **kwargs):
+            return await Client.get_session(cast("pyrogram.Client", self), *args, **kwargs)
+
+    client = RealGetSessionUploader()
+    client.big_file_upload_sessions = 2
+    with pytest.raises(SessionCleanupError) as raised:
+        await cast("pyrogram.Client", client).save_file(TrackedFile(b"h" * (33 * _PART_SIZE)))
+    assert raised.value is cleanup_err
+    assert not client.save_file_semaphore.locked()
