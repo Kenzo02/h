@@ -552,3 +552,91 @@ async def test_ordinary_missing_loaded_native_contract_fails_before_wire(monkeyp
         ):
             await f.session.invoke(ordinary_query())
     assert not f.intents and not f.session.connection.sent
+
+
+@pytest.mark.asyncio
+async def test_session_not_ready_tracks_prior_send_attempted_across_retries(monkeypatch):
+    # Attempt-0 (before first send): prior_send_attempted is False, no_send stays True.
+    cold = _session()
+    monkeypatch.setattr(cold, "WAIT_TIMEOUT", 0.001)
+    with pytest.raises(SessionNotReady) as pre_caught:
+        await cold.invoke(album_query())
+    assert pre_caught.value.prior_send_attempted is False
+    assert pre_caught.value.no_send is True
+
+    # Attempt-2+ after attempt-1 wrote to wire and dropped: prior_send_attempted is True
+    # (for non-idempotent publishers) while no_send stays True (for idempotent callers).
+    live = _started_session()
+    monkeypatch.setattr(live, "WAIT_TIMEOUT", 0.001)
+    sent_calls = 0
+
+    async def fail_first_send(query, *args, **kwargs):
+        nonlocal sent_calls
+        sent_calls += 1
+        live.is_started.clear()
+        raise ConnectionError("socket dropped after write")
+
+    monkeypatch.setattr(live, "send", fail_first_send)
+    with pytest.raises(SessionNotReady) as post_caught:
+        await live.invoke(album_query(), retries=3, retry_delay=0)
+    assert sent_calls == 1
+    assert post_caught.value.prior_send_attempted is True
+    assert post_caught.value.no_send is True
+
+
+@pytest.mark.asyncio
+async def test_restart_ingress_metrics_exclude_media_and_balance_on_mid_restart_stop(monkeypatch):
+    from pyrogram.update_ingress_metrics import UpdateIngressMetrics
+
+    media_session = _session()
+    media_session.is_media = True
+    media_session.client._update_ingress_metrics = UpdateIngressMetrics()
+    monkeypatch.setattr(media_session, "_stop", AsyncMock())
+    monkeypatch.setattr(media_session, "start", AsyncMock())
+    await media_session.restart()
+    assert media_session.client._update_ingress_metrics.counts["reconnects"] == 0
+    assert media_session.client._update_ingress_metrics.counts["reconnect_ready"] == 0
+
+    main_session = _session()
+    main_session.is_media = False
+    metrics = UpdateIngressMetrics()
+    main_session.client._update_ingress_metrics = metrics
+
+    async def stop_sets_must_stay_stopped():
+        main_session._must_stay_stopped = True
+
+    monkeypatch.setattr(main_session, "_stop", stop_sets_must_stay_stopped)
+    monkeypatch.setattr(main_session, "start", AsyncMock())
+    await main_session.restart()
+    assert metrics.counts["reconnects"] == 1
+    assert metrics.counts["reconnect_ready"] == 0
+    assert metrics.counts["reconnect_failed"] == 1
+    # Calling restart() again while already _must_stay_stopped does not skew counts.
+    await main_session.restart()
+    assert metrics.counts["reconnects"] == 1
+    assert metrics.counts["reconnect_ready"] + metrics.counts["reconnect_failed"] == metrics.counts["reconnects"]
+
+
+def test_safe_error_detail_unwraps_cause_without_leaking_arbitrary_text():
+    from pyrogram.errors import BadMsgNotification, FloodWait
+    from pyrogram.session.session import _safe_error_detail
+
+    wrapped_timeout = ConnectionError("https://token=secret")
+    wrapped_timeout.__cause__ = TimeoutError("raw private timeout text")
+    assert _safe_error_detail(wrapped_timeout) == "timed out"
+
+    wrapped_async_timeout = ConnectionError("phone=+84901234567")
+    wrapped_async_timeout.__cause__ = asyncio.TimeoutError("secret")
+    assert _safe_error_detail(wrapped_async_timeout) == "timed out"
+
+    wrapped_bad_msg = ConnectionError("secret")
+    wrapped_bad_msg.__cause__ = BadMsgNotification(16)
+    assert _safe_error_detail(wrapped_bad_msg) == "bad_msg_16"
+
+    wrapped_rpc = ConnectionError("secret")
+    wrapped_rpc.__cause__ = FloodWait(30)
+    detail_rpc = _safe_error_detail(wrapped_rpc)
+    assert detail_rpc.startswith("rpc_420") and "secret" not in detail_rpc
+
+    bare_conn = ConnectionError("https://user:pass@secret.test")
+    assert _safe_error_detail(bare_conn) == "omitted"

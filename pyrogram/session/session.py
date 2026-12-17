@@ -68,14 +68,25 @@ log = logging.getLogger(__name__)
 
 
 class SessionNotReady(TimeoutError):
-    """This invocation never entered `send`; not a no-effect guarantee for its caller.
+    """Raised when `is_started.wait()` timed out before entering `send()`.
 
-    Earlier invocations or preparation in a high-level method may already have effects.
+    `no_send` stays True as the backward-compatible marker that the failing wait
+    itself did not enter `send()` (safe for idempotent callers such as
+    `DeleteMessages`). Non-idempotent publication callers MUST inspect
+    `prior_send_attempted` (`False` proves no earlier retry attempt in this
+    `Session.invoke()` or scoped publication entered `send()`).
     """
 
-    def __init__(self, session: Session, query_name: str):
+    def __init__(
+        self,
+        session: Session,
+        query_name: str,
+        *,
+        prior_send_attempted: bool = False,
+    ):
         self.session = session
         self.query_name = query_name
+        self.prior_send_attempted = bool(prior_send_attempted)
         self.no_send = True
         super().__init__(
             f'Waited {session.WAIT_TIMEOUT}s to invoke "{query_name}", and {session} is not started'
@@ -331,7 +342,11 @@ async def _invoke_ordinary_publication(
                 if policy.unknown:
                     msg = "ordinary_publication_outcome_unconfirmed"
                     raise PublicationUnconfirmed(msg) from error
-                raise SessionNotReady(session, f"messages.{policy.method}") from error
+                raise SessionNotReady(
+                    session,
+                    f"messages.{policy.method}",
+                    prior_send_attempted=bool(policy.attempted),
+                ) from error
             await policy.wait_retry(attempt, "readiness")
             continue
         if not policy.attempted:
@@ -428,14 +443,25 @@ async def _finish_cleanup(
 
 def _safe_error_detail(error: BaseException | None) -> str:
     # Arbitrary exception text can contain TL data, auth bytes or credential URLs.
-    # Allow only details derived from known system codes, not the supplied text.
+    # Allow only details derived from known system/protocol codes, not supplied text.
     if error is None:
         return "none"
     if isinstance(error, asyncio.CancelledError):
         return "cancelled"
-    if isinstance(error, TimeoutError):
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
         return "timed out"
     cause = error.__cause__ if error.__cause__ is not None else error
+    if isinstance(cause, asyncio.CancelledError):
+        return "cancelled"
+    if isinstance(cause, (TimeoutError, asyncio.TimeoutError)):
+        return "timed out"
+    if isinstance(cause, BadMsgNotification) and isinstance(getattr(cause, "code", None), int):
+        return f"bad_msg_{cause.code}"
+    if isinstance(cause, RPCError) and isinstance(getattr(cause, "CODE", None), int):
+        rpc_id = getattr(cause, "ID", None)
+        if isinstance(rpc_id, str) and rpc_id.isascii() and rpc_id.replace("_", "").isalnum():
+            return f"rpc_{cause.CODE}_{rpc_id[:48]}"
+        return f"rpc_{cause.CODE}"
     if isinstance(cause, OSError) and isinstance(cause.errno, int) and 0 < cause.errno < 256:
         return os.strerror(cause.errno)[:120]
     return "omitted"
@@ -527,7 +553,7 @@ class Result:
 class Session:
     ORDINARY_PUBLICATION_CONTRACT_VERSION = 1
     ORDINARY_PUBLICATION_RESULT_CONTRACT_VERSION = 1
-    START_TIMEOUT = 2
+    START_TIMEOUT = 5
     STOP_TIMEOUT = 2
     WAIT_TIMEOUT = 15
     SLEEP_THRESHOLD = 10
@@ -1119,22 +1145,29 @@ class Session:
 
     async def restart(self):
         async with self.restart_lock:
-            record_ingress(self.client, "reconnects")
+            track_ingress = not self.is_media and not self._must_stay_stopped
+            if track_ingress:
+                record_ingress(self.client, "reconnects")
             self._reconnecting = True
             try:
                 if self.stored_msg_ids:
                     self.recent_msg_ids = self.stored_msg_ids[:30]
                 await self._stop()
                 if self._must_stay_stopped:
+                    if track_ingress:
+                        record_ingress(self.client, "reconnect_failed")
                     return
                 await self.start()
                 # Public stop wins even across the reconnect handoff.
                 if self._must_stay_stopped:
                     await self._stop()
-                else:
+                    if track_ingress:
+                        record_ingress(self.client, "reconnect_failed")
+                elif track_ingress:
                     record_ingress(self.client, "reconnect_ready")
             except BaseException:
-                record_ingress(self.client, "reconnect_failed")
+                if track_ingress:
+                    record_ingress(self.client, "reconnect_failed")
                 raise
             finally:
                 self._reconnecting = False
@@ -1686,17 +1719,21 @@ class Session:
         #  session whose `connection` is still `None`: `AttributeError: 'NoneType' object has
         #  no attribute 'protocol'`, naming neither the session nor the query.
         except asyncio.TimeoutError as e:
-            raise SessionNotReady(self, query_name) from e
+            raise SessionNotReady(self, query_name, prior_send_attempted=False) from e
+        prior_send_attempted = False
         for attempt in range(1, retries + 1):
             # A failed send can wake up while restart() is still reconnecting.
             try:
                 await asyncio.wait_for(self.is_started.wait(), self.WAIT_TIMEOUT)
             except asyncio.TimeoutError as e:
-                raise SessionNotReady(self, query_name) from e
+                raise SessionNotReady(
+                    self, query_name, prior_send_attempted=prior_send_attempted
+                ) from e
 
             try:
                 if scoped_publication and policy is not None:
                     policy.attempted = True
+                prior_send_attempted = True
                 result = await self.send(query, timeout=timeout)
                 if scoped_publication and policy is not None:
                     policy.succeeded = True
