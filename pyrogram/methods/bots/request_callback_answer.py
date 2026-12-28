@@ -86,6 +86,6 @@ class RequestCallbackAnswer:
                 data=data,
                 password=password,
             ),
-            retries=1,
+            retries=1,  # This fork counts total attempts; never repeat a click.
             timeout=timeout,
         )

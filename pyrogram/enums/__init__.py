@@ -21,6 +21,7 @@
 from .block_list import BlockList
 from .business_schedule import BusinessSchedule
 from .button_style import ButtonStyle
+from .callback_query_mode import CallbackQueryMode
 from .chat_action import ChatAction
 from .chat_event_action_type import ChatEventActionType
 from .chat_join_request_query_result import ChatJoinRequestQueryResult
@@ -54,6 +55,7 @@ from .privacy_rule_type import PrivacyRuleType
 from .profile_tab import ProfileTab
 from .proxy_scheme import ProxyScheme
 from .sent_code_type import SentCodeType
+from .sponsored_message_report_status import SponsoredMessageReportStatus
 from .sticker_type import StickerType
 from .stories_privacy_rules import StoriesPrivacyRules
 from .suggested_post_refund_reason import SuggestedPostRefundReason
@@ -68,6 +70,7 @@ __all__ = [
     "StickerFormat",
     "BusinessSchedule",
     "ButtonStyle",
+    "CallbackQueryMode",
     "ChatAction",
     "ChatEventActionType",
     "ChatJoinRequestQueryResult",
@@ -101,6 +104,7 @@ __all__ = [
     "ProfileTab",
     "ProxyScheme",
     "SentCodeType",
+    "SponsoredMessageReportStatus",
     "StickerType",
     "StoriesPrivacyRules",
     "SuggestedPostRefundReason",

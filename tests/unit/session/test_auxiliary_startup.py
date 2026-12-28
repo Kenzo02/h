@@ -1137,6 +1137,8 @@ async def test_restart_trigger_survives_backoff_at_consumer_error_floor(
     session = await h.media()
     session.RESTART_RETRY_DELAY = 0.01
     session.RESTART_RETRY_MAX_DELAY = 0.01
+    # Transport 429 and failed reconnects have independent delay settings.
+    session.RETRY_DELAY = 0.01
     h.modes[(DC, True)] = "secret_error"
     await session.connection.incoming.put(packet)
     await wait_until(lambda: "phase=reconnect-backoff" in error_consumer_log.getvalue())

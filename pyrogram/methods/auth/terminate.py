@@ -53,12 +53,22 @@ class Terminate:
             await self.invoke(raw.functions.account.FinishTakeoutSession())
             log.info("Takeout session %s finished", self.takeout_id)
 
-        await self.storage.save()
         await _finish_cleanup(self._terminate_resources(clear_handlers=clear_handlers))
 
     async def _terminate_resources(self: pyrogram.Client, clear_handlers: bool = True):
         # Also owns rollback before initialize has committed is_initialized.
         failures = []
+        if self._storage_saver_task is not None:
+            self._storage_saver_task.cancel()
+            await asyncio.wait([self._storage_saver_task])
+            self._storage_saver_task = None
+
+        if self.is_initialized:
+            try:
+                await self.storage.save()
+            except (Exception, asyncio.CancelledError) as error:
+                failures.append(("storage-save", error))
+
         try:
             await self.dispatcher.stop(clear_handlers=clear_handlers)
         except SessionCleanupError as error:

@@ -435,8 +435,13 @@ class SQLiteStorage(Storage):
         self._init_username_tx_marker()
 
     async def save(self):
-        await self.date(int(time.time()))
+        # Not `self.date()`: its `with self.conn:` rolls back every pending write when the
+        #  commit fails, while a bare `commit()` keeps them for the next save to retry.
+        #  https://www.sqlite.org/lang_transaction.html
+        self._sync_known_changes_before_write()
+        self.conn.execute("UPDATE sessions SET date = ?", (int(time.time()),))
         self.conn.commit()
+        self._record_known_changes_after_write()
 
     async def close(self):
         self._peer_cache.clear()

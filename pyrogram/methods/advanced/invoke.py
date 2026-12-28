@@ -63,7 +63,9 @@ class Invoke:
                 The API Schema function filled with proper arguments.
 
             retries (``int``, *optional*):
-                Number of retries.
+                Maximum number of attempts, including the initial send.
+                Pass 1 to send once or 0 to make no attempt.
+                Defaults to the client's setting.
 
             timeout (``float``, *optional*):
                 Timeout in seconds.

@@ -765,8 +765,8 @@ class TCP:
             if not inner.done():
                 inner.cancel()
             raise
-        except OSError as e:
-            log.debug("Recv OSError: %s %s", type(e).__name__, e)
+        except (OSError, asyncio.TimeoutError) as e:
+            log.debug("Recv failed: %s after %d/%d bytes", type(e).__name__, read_bytes, length)
             return None
         finally:
             timer_box[0].cancel()

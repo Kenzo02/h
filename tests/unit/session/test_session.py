@@ -21,11 +21,13 @@
 from __future__ import annotations as _annotations
 
 import asyncio
+import gc
 import time
 from hashlib import sha1, sha256
 from io import BytesIO
 from os import urandom
 from typing import TYPE_CHECKING, Final
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -33,8 +35,16 @@ import pyrogram
 from pyrogram import raw
 from pyrogram.errors import BadMsgNotification
 from pyrogram.crypto import aes, mtproto
-from pyrogram.raw.core import FutureSalt, FutureSalts, Long, Message, MsgContainer, TLObject
-from pyrogram.session.session import Result, Session, SessionState
+from pyrogram.raw.core import (
+    FutureSalt,
+    FutureSalts,
+    Int,
+    Long,
+    Message,
+    MsgContainer,
+    TLObject,
+)
+from pyrogram.session.session import AuthKeyNotFound, Result, Session, SessionState
 
 if TYPE_CHECKING:
     from concurrent.futures import Executor
@@ -121,9 +131,8 @@ class AnsweringConnection(StubConnection):
     async def send(self, payload: bytes) -> None:
         await super().send(payload)
 
-        for result in self._session.results.values():
-            result.value = self._answers.pop(0)
-            result.event.set()
+        for msg_id in self._session.results:
+            self._session.results.resolve(msg_id, answer=self._answers.pop(0))
 
 
 def _bad_msg_notification(*, error_code: int) -> raw.types.BadMsgNotification:
@@ -148,6 +157,19 @@ def _started_session() -> Session:
     session.is_started.set()
 
     return session
+
+
+async def test_outgoing_message_serializes_once_when_packed() -> None:
+    body = raw.functions.Ping(ping_id=1).write()
+    request = Mock(write=Mock(return_value=body))
+    message = await _session().msg_factory.create(request)
+    request.write.assert_not_called()
+
+    packet = message.write()
+
+    request.write.assert_called_once_with()
+    assert message.length == len(body)
+    assert packet == Long(message.msg_id) + Int(message.seq_no) + Int(len(body)) + body
 
 
 def _pack_as_server(message: Message, *, session_id: bytes, auth_key: bytes) -> bytes:
@@ -425,6 +447,317 @@ async def test_a_restart_already_starting_is_stopped_again() -> None:
 
 
 @pytest.mark.parametrize(
+    ("error_code", "error_message"),
+    [
+        pytest.param(
+            404,
+            "Auth key not found in the system. Try again or delete your session file "
+            "and log in again with your phone number or bot token.",
+            id="auth-key-not-found",
+        ),
+        pytest.param(
+            429,
+            "Transport flood. Please slow down your requests.",
+            id="transport-flood",
+        ),
+    ],
+)
+async def test_a_transport_error_on_a_started_session_restarts_it(
+    caplog: pytest.LogCaptureFixture,
+    *,
+    error_code: int,
+    error_message: str,
+) -> None:
+    session = _started_session()
+
+    restarted = asyncio.Event()
+
+    async def restart() -> None:
+        session.is_started.set()
+        restarted.set()
+
+    session.restart = restart
+
+    # Before: `-404` raised `AuthKeyNotFound` ahead of the restart, so the session
+    #  stayed `STARTED` with nothing reading its connection.
+    await _receive_transport_error(session, error_code=error_code)
+    await asyncio.wait_for(restarted.wait(), _NOT_DONE_TIMEOUT)
+
+    # The transport code remains visible even when reconnect succeeds.
+    assert f"Server sent transport error: {error_code} ({error_message})" in caplog.messages
+
+
+class RestartCounter:
+    def __init__(self, session: Session) -> None:
+        self.session = session
+        self._count: int = 0
+
+    @property
+    def count(self) -> int:
+        return self._count
+
+    async def __call__(self) -> None:
+        self._count += 1
+        self.session.is_started.set()
+
+
+async def _receive_transport_error(
+    session: Session,
+    *,
+    error_code: int,
+) -> None:
+    # A transport error is a 4-byte packet holding the negated code.
+    session.connection.packets = [Int(-error_code)]
+
+    session.client.is_connected = True
+    session.recv_task = asyncio.create_task(session.recv_worker())
+    if error_code == 404:
+        with pytest.raises(AuthKeyNotFound):
+            await session.recv_task
+    else:
+        await session.recv_task
+    if session.restart_task is not None:
+        await asyncio.wait_for(session.restart_task, _NOT_DONE_TIMEOUT)
+
+
+async def _wait_until_stopped(session: Session) -> None:
+    while session.state is not SessionState.STOPPED:
+        await asyncio.sleep(0)
+
+
+async def test_a_key_the_server_keeps_rejecting_ends_in_auth_key_not_found(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    session = _started_session()
+    session.restart = RestartCounter(session)
+
+    for _ in range(Session.TRANSPORT_ERROR_RETRIES):
+        await _receive_transport_error(session, error_code=404)
+
+    # The reconnect in flight: `start()` waits for its `Ping`, a call waits for the start.
+    session.is_started.clear()
+    session._state = SessionState.STARTING
+
+    pinging = asyncio.ensure_future(session.send(raw.functions.Ping(ping_id=0)))
+    invoking = asyncio.ensure_future(session.invoke(raw.functions.help.GetConfig()))
+
+    while not session.results:
+        await asyncio.sleep(0)
+
+    # Before: every `-404` restarted the session, forever.
+    await _receive_transport_error(session, error_code=404)
+
+    for call in (pinging, invoking):
+        with pytest.raises(AuthKeyNotFound):
+            await asyncio.wait_for(call, _NOT_DONE_TIMEOUT)
+
+    await asyncio.wait_for(_wait_until_stopped(session), _NOT_DONE_TIMEOUT)
+
+    assert session.restart.count == Session.TRANSPORT_ERROR_RETRIES
+    assert any(
+        message.endswith(
+            f": transport error 404 on {Session.TRANSPORT_ERROR_RETRIES + 1} connections in a row, "
+            "the server no longer knows its auth key"
+        )
+        for message in caplog.messages
+    )
+
+
+def _started_media_session(client: pyrogram.Client) -> Session:
+    session = Session(client, _DC_ID, "127.0.0.1", _PORT, _AUTH_KEY, test_mode=True, is_media=True)
+
+    session.connection = StubConnection()
+    session._state = SessionState.STARTED
+    session.is_started.set()
+
+    return session
+
+
+async def _give_up(session: Session) -> None:
+    session.restart = RestartCounter(session)
+
+    for _ in range(Session.TRANSPORT_ERROR_RETRIES + 1):
+        await _receive_transport_error(session, error_code=404)
+
+    await asyncio.wait_for(_wait_until_stopped(session), _NOT_DONE_TIMEOUT)
+
+
+async def test_a_media_session_that_gave_up_leaves_the_client() -> None:
+    client = pyrogram.Client("test", api_id=1, api_hash="0" * 32, in_memory=True)
+    media_session = client.media_sessions[_DC_ID] = _started_media_session(client)
+
+    # Before: the stopped session stayed here, and `get_session()` handed it to the next call.
+    await _give_up(media_session)
+
+    assert _DC_ID not in client.media_sessions
+
+
+async def test_a_media_session_that_gave_up_takes_the_session_it_borrowed_the_key_from() -> None:
+    client = pyrogram.Client("test", api_id=1, api_hash="0" * 32, in_memory=True)
+
+    # Off the home DC the media session borrows the key of the DC's own session.
+    dc_session = client.sessions[_DC_ID] = _started_session()
+    dc_session.client = client
+    media_session = client.media_sessions[_DC_ID] = _started_media_session(client)
+
+    await _give_up(media_session)
+    await asyncio.wait_for(_wait_until_stopped(dc_session), _NOT_DONE_TIMEOUT)
+
+    # Kept, a new media session would borrow the same rejected key.
+    assert _DC_ID not in client.sessions
+
+
+async def test_a_media_session_that_gave_up_leaves_a_session_with_another_key() -> None:
+    client = pyrogram.Client("test", api_id=1, api_hash="0" * 32, in_memory=True)
+
+    dc_session = client.sessions[_DC_ID] = _started_session()
+    dc_session.auth_key = bytes([1]) * 256
+    media_session = client.media_sessions[_DC_ID] = _started_media_session(client)
+
+    await _give_up(media_session)
+
+    assert client.sessions[_DC_ID] is dc_session
+    assert dc_session.state is SessionState.STARTED
+
+
+async def test_a_media_session_that_gave_up_leaves_the_one_that_replaced_it() -> None:
+    client = pyrogram.Client("test", api_id=1, api_hash="0" * 32, in_memory=True)
+    media_session = _started_media_session(client)
+    replacement = client.media_sessions[_DC_ID] = _started_media_session(client)
+
+    await _give_up(media_session)
+
+    assert client.media_sessions[_DC_ID] is replacement
+
+
+@pytest.mark.parametrize(
+    ("transport_error_count", "delay"),
+    [
+        pytest.param(0, None, id="none-after-other-errors"),
+        pytest.param(1, 1, id="first"),
+        pytest.param(3, 4, id="third"),
+        pytest.param(6, 32, id="last"),
+        pytest.param(10, 32, id="capped"),
+    ],
+)
+async def test_a_restart_after_a_transport_error_waits_longer_each_time(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    transport_error_count: int,
+    delay: int | None,
+) -> None:
+    session = _started_session()
+    session._transport_error_count = transport_error_count
+
+    async def start() -> None:
+        pass
+
+    session.start = start
+
+    sleeps: list[float] = []
+    states: list[SessionState] = []
+    sleep = asyncio.sleep
+
+    # The wait comes after the stop: before it, the session is `STARTED` with no receive worker.
+    async def record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        states.append(session.state)
+
+        await sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+
+    await session.restart()
+
+    assert sleeps == ([] if delay is None else [Session.RETRY_DELAY * delay])
+    assert states == ([] if delay is None else [SessionState.STOPPED])
+
+
+async def test_an_answered_invoke_leaves_nothing_waiting_for_the_auth_key_to_go() -> None:
+    session = _started_session()
+
+    async def send(
+        data: TLObject,
+        *,
+        wait_response: bool = True,
+        timeout: float = Session.WAIT_TIMEOUT,
+    ) -> raw.types.Pong:
+        return raw.types.Pong(
+            msg_id=0,
+            ping_id=0,
+        )
+
+    session.send = send
+
+    for _ in range(3):
+        await session.invoke(raw.functions.Ping(ping_id=0))
+
+    await asyncio.sleep(0)
+
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+async def test_cancelling_an_invoke_during_reconnect_drains_both_waiters() -> None:
+    session = _session()
+    before = asyncio.all_tasks()
+    request = asyncio.create_task(session.invoke(raw.functions.help.GetConfig()))
+    await asyncio.sleep(0)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    assert asyncio.all_tasks() == before
+
+
+async def test_a_transport_flood_backs_off_and_never_gives_up() -> None:
+    session = _started_session()
+    session.restart = RestartCounter(session)
+
+    for _ in range(Session.TRANSPORT_ERROR_RETRIES + 1):
+        await _receive_transport_error(session, error_code=429)
+
+    assert session.restart.count == Session.TRANSPORT_ERROR_RETRIES + 1
+    assert session._transport_error_count == Session.TRANSPORT_ERROR_RETRIES + 1
+    assert session.state is SessionState.STARTED
+
+
+async def test_a_404_after_other_transport_errors_counts_from_one() -> None:
+    session = _started_session()
+    session.restart = RestartCounter(session)
+
+    for _ in range(Session.TRANSPORT_ERROR_RETRIES):
+        await _receive_transport_error(session, error_code=429)
+
+    await _receive_transport_error(session, error_code=404)
+
+    assert session._transport_error_count == 1
+    assert session.state is SessionState.STARTED
+
+
+async def test_a_packet_that_decrypts_resets_the_transport_error_count() -> None:
+    session = _started_session()
+    session.restart = RestartCounter(session)
+
+    for _ in range(Session.TRANSPORT_ERROR_RETRIES):
+        await _receive_transport_error(session, error_code=404)
+
+    pong = raw.types.Pong(
+        msg_id=0,
+        ping_id=0,
+    )
+    packet = await _server_packet(
+        session=session,
+        body=pong,
+    )
+
+    await session.handle_packet(packet)
+
+    await _receive_transport_error(session, error_code=404)
+
+    assert session.restart.count == Session.TRANSPORT_ERROR_RETRIES + 1
+    assert session.state is SessionState.STARTED
+
+
+@pytest.mark.parametrize(
     "worker",
     [
         pytest.param("ping_task", id="ping"),
@@ -457,6 +790,83 @@ async def test_a_restart_gets_past_a_worker_that_died(worker: str) -> None:
     assert getattr(session, worker) is None
 
 
+async def test_stop_preserves_an_answer_received_before_send_returns() -> None:
+    session = _started_session()
+
+    async def answer_and_stop(payload: bytes) -> None:
+        (msg_id,) = session.results
+        pong = raw.types.Pong(msg_id=msg_id, ping_id=42)
+        await session.handle_packet(await _server_packet(session=session, body=pong))
+        await session.stop()
+
+    session.connection.send = answer_and_stop
+    result = await session.send(raw.functions.Ping(ping_id=42))
+
+    assert result.ping_id == 42
+    assert session.results == {}
+
+
+async def test_request_timeout_drains_the_waiter() -> None:
+    session = _started_session()
+    pending = []
+
+    async def no_answer(payload: bytes) -> None:
+        pending.extend(session.results.values())
+
+    session.connection.send = no_answer
+    with pytest.raises(TimeoutError, match="Request timed out"):
+        await session.send(raw.functions.Ping(ping_id=0), timeout=0)
+
+    assert not pending[0].event.is_set()
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+    assert session.results == {}
+
+
+async def test_a_second_answer_to_the_same_request_is_ignored() -> None:
+    session = _started_session()
+    msg_id = await session.msg_factory.allocate_message_identity()
+    future = session.results.add(msg_id)
+
+    first, second = (
+        raw.types.Pong(
+            msg_id=msg_id,
+            ping_id=ping_id,
+        )
+        for ping_id in (1, 2)
+    )
+
+    for pong in (first, second):
+        packet = await _server_packet(
+            session=session,
+            body=pong,
+        )
+
+        await session.handle_packet(packet)
+
+    assert future.value == first
+
+
+async def test_a_send_failing_after_stop_leaves_no_unretrieved_exception() -> None:
+    session = _started_session()
+    unretrieved: list[str] = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _, context: unretrieved.append(context["message"]),
+    )
+
+    async def stop_then_fail(payload: bytes) -> None:
+        await session.stop()
+        raise ConnectionResetError
+
+    session.connection.send = stop_then_fail
+    with pytest.raises(ConnectionResetError):
+        await session.send(raw.functions.Ping(ping_id=0))
+
+    gc.collect()
+    await asyncio.sleep(0)
+
+    assert unretrieved == []
+
+
 async def test_stop_fails_the_request_still_waiting_for_its_answer() -> None:
     session = _started_session()
 
@@ -473,6 +883,16 @@ async def test_stop_fails_the_request_still_waiting_for_its_answer() -> None:
     assert session.results == {}
 
 
+async def test_stop_empties_the_pending_requests_before_any_waiter_runs() -> None:
+    session = _started_session()
+    future = session.results.add(await session.msg_factory.allocate_message_identity())
+
+    await session.stop()
+
+    assert session.results == {}
+    assert isinstance(future.exception, TimeoutError)
+
+
 async def test_a_cancelled_request_leaves_no_waiter_behind() -> None:
     session = _started_session()
 
@@ -481,9 +901,13 @@ async def test_a_cancelled_request_leaves_no_waiter_behind() -> None:
     while not session.results:
         await asyncio.sleep(0)
 
+    (future,) = session.results.values()
     sending.cancel()
-    await asyncio.gather(sending, return_exceptions=True)
+    with pytest.raises(asyncio.CancelledError):
+        await sending
 
+    assert not future.event.is_set()
+    assert asyncio.all_tasks() == {asyncio.current_task()}
     assert session.results == {}
 
 
@@ -500,11 +924,169 @@ async def test_a_restart_keeps_the_acks_the_session_still_owes() -> None:
     assert session.pending_acks == {unacked_msg_id}
 
 
+def _recorded_sends(session: Session) -> list[TLObject]:
+    """Replace `session.send` with one that only records what it is given"""
+    sent: list[TLObject] = []
+
+    async def send(
+        data: TLObject,
+        wait_response: bool = True,
+        timeout: float = Session.WAIT_TIMEOUT,
+    ) -> None:
+        sent.append(data)
+
+    session.send = send
+
+    return sent
+
+
+async def _updates_too_long_packet(session: Session) -> bytes:
+    """A content-related server message, which the session owes an ack for"""
+    return await _server_packet(
+        session=session,
+        body=raw.types.UpdatesTooLong(),
+    )
+
+
+async def test_the_acks_leave_once_the_threshold_is_owed() -> None:
+    session = _started_session()
+    sent = _recorded_sends(session)
+
+    for _ in range(Session.ACKS_THRESHOLD - 1):
+        await session.handle_packet(await _updates_too_long_packet(session))
+
+    assert sent == []
+
+    await session.handle_packet(await _updates_too_long_packet(session))
+
+    assert [type(data) for data in sent] == [raw.types.MsgsAck]
+    assert len(sent[0].msg_ids) == Session.ACKS_THRESHOLD
+    assert session.pending_acks == set()
+
+
+async def test_no_ack_is_sent_when_none_is_owed() -> None:
+    session = _started_session()
+    sent = _recorded_sends(session)
+
+    await session._send_acks()
+
+    assert sent == []
+
+
+async def test_an_ack_queued_while_the_acks_are_on_their_way_stays_owed() -> None:
+    session = _started_session()
+
+    sent_msg_id: int = await session.msg_factory.allocate_message_identity() + 1
+    late_msg_id: int = await session.msg_factory.allocate_message_identity() + 1
+
+    session.pending_acks.add(sent_msg_id)
+
+    async def send(
+        data: TLObject,
+        wait_response: bool = True,
+        timeout: float = Session.WAIT_TIMEOUT,
+    ) -> None:
+        # Another `handle_packet` queues an ack while these are being sent.
+        session.pending_acks.add(late_msg_id)
+
+    session.send = send
+
+    await session._send_acks()
+
+    assert session.pending_acks == {late_msg_id}
+
+
+async def test_the_ping_task_sends_a_single_owed_ack(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Above zero, for the reason `test_the_ping_task_outlives_a_bad_msg_notification_for_its_future_salts` gives.
+    monkeypatch.setattr(Session, "PING_INTERVAL", _SHORT_STOP_TIMEOUT / 10)
+
+    session = _started_session()
+    sent: list[TLObject] = []
+    acked = asyncio.Event()
+
+    # A server message identity is odd.
+    owed_msg_id: int = await session.msg_factory.allocate_message_identity() + 1
+    session.pending_acks.add(owed_msg_id)
+
+    async def send(
+        data: TLObject,
+        wait_response: bool = True,
+        timeout: float = Session.WAIT_TIMEOUT,
+    ) -> None:
+        sent.append(data)
+
+        if isinstance(data, raw.types.MsgsAck):
+            acked.set()
+
+    async def update_future_salts() -> None:
+        pass
+
+    session.send = send
+    session._update_future_salts = update_future_salts
+    ping_task = asyncio.create_task(session.ping_worker())
+
+    await asyncio.wait_for(acked.wait(), _NOT_DONE_TIMEOUT)
+
+    session.ping_task_event.set()
+    await ping_task
+
+    acks = [data for data in sent if isinstance(data, raw.types.MsgsAck)]
+
+    assert acks == [raw.types.MsgsAck(msg_ids=[owed_msg_id])]
+    assert session.pending_acks == set()
+
+
+async def test_the_ping_task_keeps_an_owed_ack_its_send_failed_to_carry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Session, "PING_INTERVAL", _SHORT_STOP_TIMEOUT / 10)
+
+    session = _started_session()
+    ack_attempts: list[TLObject] = []
+    acked = asyncio.Event()
+
+    owed_msg_id: int = await session.msg_factory.allocate_message_identity() + 1
+    session.pending_acks.add(owed_msg_id)
+
+    async def send(
+        data: TLObject,
+        wait_response: bool = True,
+        timeout: float = Session.WAIT_TIMEOUT,
+    ) -> None:
+        if not isinstance(data, raw.types.MsgsAck):
+            return
+
+        ack_attempts.append(data)
+
+        # What every transport send failure becomes.
+        if len(ack_attempts) == 1:
+            raise OSError("connection lost")
+
+        acked.set()
+
+    async def update_future_salts() -> None:
+        pass
+
+    session.send = send
+    session._update_future_salts = update_future_salts
+    ping_task = asyncio.create_task(session.ping_worker())
+
+    await asyncio.wait_for(acked.wait(), _NOT_DONE_TIMEOUT)
+
+    session.ping_task_event.set()
+    await ping_task
+
+    assert ack_attempts == [raw.types.MsgsAck(msg_ids=[owed_msg_id])] * 2
+    assert session.pending_acks == set()
+
+
 async def test_a_rejected_message_does_not_drop_the_rest_of_its_container() -> None:
     session = _started_session()
 
     ping_msg_id = await session.msg_factory.allocate_message_identity()
-    session.results[ping_msg_id] = Result()
+    session.results.add(ping_msg_id)
 
     # Server identities are odd: 1 modulo 4 for an answer, 3 for anything else. The
     #  re-sent message keeps its older identity, which is below the one stored first.
@@ -541,7 +1123,7 @@ async def test_a_rejected_message_does_not_drop_the_rest_of_its_container() -> N
     )
 
     # Was "Restarting session due to - TimeoutError - Request timed out" from `start()`.
-    assert session.results[ping_msg_id].event.is_set()
+    assert session.results[ping_msg_id].value == pong
     assert session.stored_msg_ids == [new_session_msg_id, pong_msg_id]
 
 
@@ -549,7 +1131,7 @@ async def test_a_bad_server_salt_nobody_awaits_still_updates_the_salt() -> None:
     session = _started_session()
     session.salt = _STALE_SALT
 
-    # `ping_worker` sends with `wait_response=False`, so nothing registers a `Result`.
+    # `ping_worker` sends with `wait_response=False`, so no future is registered.
     ping_msg_id = await session.msg_factory.allocate_message_identity()
 
     await session.handle_packet(
@@ -568,7 +1150,7 @@ async def test_a_bad_server_salt_still_resolves_the_call_that_waits_for_it() -> 
     session.salt = _STALE_SALT
 
     awaited_msg_id = await session.msg_factory.allocate_message_identity()
-    session.results[awaited_msg_id] = Result()
+    session.results.add(awaited_msg_id)
 
     await session.handle_packet(
         await _bad_server_salt_packet(
@@ -577,7 +1159,7 @@ async def test_a_bad_server_salt_still_resolves_the_call_that_waits_for_it() -> 
         ),
     )
 
-    assert session.results[awaited_msg_id].event.is_set()
+    assert isinstance(session.results[awaited_msg_id].value, raw.types.BadServerSalt)
     assert session.salt == _NEW_SALT
 
 
@@ -1206,6 +1788,61 @@ async def test_start_handshake_accepts_fresh_pong_after_replayed_container_items
         assert session.ignore_count == 0
     finally:
         await session.stop()
+
+
+async def test_session_invoke_with_zero_attempts_does_not_send() -> None:
+    session = _started_session()
+    pong = raw.types.Pong(msg_id=0, ping_id=0)
+    session.connection = AnsweringConnection(session=session, answers=[pong])
+
+    with pytest.raises(TimeoutError):
+        await session.invoke(raw.functions.Ping(ping_id=0), retries=0)
+    assert not session.connection.sent
+    assert await session.invoke(raw.functions.Ping(ping_id=0), retries=1) == pong
+    assert len(session.connection.sent) == 1
+
+
+@pytest.mark.parametrize(
+    ("client_retries", "retries", "attempts"),
+    [(3, 0, 0), (0, None, 0), (2, None, 2), (0, 1, 1), (1, 3, 3)],
+)
+async def test_client_invoke_counts_the_initial_send_in_the_attempt_budget(
+    client_retries: int,
+    retries: int | None,
+    attempts: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _started_session()
+    client = session.client
+    client.session = session
+    client.is_connected = True
+    client.retries = client_retries
+    send = AsyncMock(side_effect=OSError("connection lost"))
+    sleep = AsyncMock()
+    monkeypatch.setattr(session, "send", send)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    with pytest.raises(TimeoutError):
+        await client.invoke(raw.functions.help.GetConfig(), retries=retries)
+
+    assert send.await_count == attempts
+    assert sleep.await_count == max(0, attempts - 1)
+
+
+async def test_request_callback_answer_does_not_repeat_a_click_on_timeout() -> None:
+    session = _started_session()
+    client = session.client
+    client.session = session
+    client.is_connected = True
+    client.retry_delay = 0
+    client.resolve_peer = AsyncMock(return_value=raw.types.InputPeerSelf())
+    send = AsyncMock(side_effect=TimeoutError)
+    session.send = send
+
+    with pytest.raises(TimeoutError):
+        await client.request_callback_answer("me", 1, b"click")
+
+    send.assert_awaited_once()
 
 
 async def test_a_bad_msg_notification_answer_is_raised_not_returned() -> None:

@@ -53,6 +53,9 @@ class Initialize:
 
         try:
             await self.dispatcher.start()
+            self._storage_saver_task = asyncio.create_task(self._storage_saver())
+            if not self.no_updates:
+                self.updates_watchdog_task = asyncio.create_task(self.updates_watchdog())
         except BaseException as startup_error:
             # Start callbacks and gap recovery can publish both dispatcher workers
             # and media/auxiliary sessions before initialization commits.
@@ -65,8 +68,5 @@ class Initialize:
             except Exception as cleanup_error:
                 raise startup_error from cleanup_error
             raise
-
-        if not self.no_updates:
-            self.updates_watchdog_task = asyncio.create_task(self.updates_watchdog())
 
         self.is_initialized = True

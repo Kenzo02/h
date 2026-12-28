@@ -33,7 +33,7 @@ from enum import Enum, auto
 from functools import partial
 from hashlib import sha1, sha256
 from io import BytesIO
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 import pyrogram
 from pyrogram import raw, utils
@@ -56,7 +56,8 @@ from pyrogram.raw.all import layer
 from pyrogram.raw.core import FutureSalt, FutureSalts, Int, MsgContainer, TLObject
 from pyrogram.update_ingress_metrics import record_ingress
 
-from .internals import MsgFactory
+from .internals import MsgFactory, PendingRequests
+from .internals.pending_requests import Result
 from .update_custody import PendingUpdateCustody, PtsRange
 
 if TYPE_CHECKING:
@@ -65,6 +66,16 @@ if TYPE_CHECKING:
     from pyrogram.connection import Connection
 
 log = logging.getLogger(__name__)
+
+_AUTH_KEY_NOT_FOUND_MESSAGE: Final = (
+    "Auth key not found in the system. Try again or delete your session file "
+    "and log in again with your phone number or bot token."
+)
+_TRANSPORT_ERRORS: Final[dict[int, str]] = {
+    404: _AUTH_KEY_NOT_FOUND_MESSAGE,
+    429: "Transport flood. Please slow down your requests.",
+    444: "Invalid data center. Please check your configuration.",
+}
 
 
 class SessionNotReady(TimeoutError):
@@ -336,7 +347,12 @@ async def _invoke_ordinary_publication(
             msg = "ordinary_publication_query_mutated"
             raise PublicationUnconfirmed(msg)
         try:
-            await asyncio.wait_for(session.is_started.wait(), session.WAIT_TIMEOUT)
+            if not await session._wait_started_or_auth_key_gone():
+                raise asyncio.TimeoutError
+        except AuthKeyNotFound as error:
+            if policy.unknown:
+                raise PublicationUnconfirmed("ordinary_publication_outcome_unconfirmed") from error
+            raise
         except asyncio.TimeoutError as error:
             if attempt == policy.max_retries:
                 if policy.unknown:
@@ -359,6 +375,9 @@ async def _invoke_ordinary_publication(
         except asyncio.CancelledError:
             policy.unknown = True
             raise
+        except AuthKeyNotFound as error:
+            policy.unknown = True
+            raise PublicationUnconfirmed("ordinary_publication_outcome_unconfirmed") from error
         except (OSError, InternalServerError, ServiceUnavailable) as error:
             policy.unknown = True
             failure = error
@@ -531,25 +550,6 @@ class AuthKeyNotFound(TransportError):
     pass
 
 
-class TransportFlood(TransportError):
-    pass
-
-
-class InvalidDC(TransportError):
-    pass
-
-
-class Result:
-    __slots__ = ("value", "event", "exception")
-
-    def __init__(self):
-        self.value: Any = None
-        self.event: asyncio.Event = asyncio.Event()
-
-        # Set instead of `value` when no answer can arrive; `send()` re-raises it.
-        self.exception: Exception | None = None
-
-
 class Session:
     ORDINARY_PUBLICATION_CONTRACT_VERSION = 1
     ORDINARY_PUBLICATION_RESULT_CONTRACT_VERSION = 1
@@ -567,6 +567,15 @@ class Session:
     MAX_CONSECUTIVE_IGNORED = 30
     RESTART_RETRY_DELAY = 1
     RESTART_RETRY_MAX_DELAY = 30
+
+    # Reconnects in a row on one transport error before the delay stops doubling, about a
+    #  minute in all. TDLib backs off on `-429` and never gives up on it; on `-404` it checks
+    #  the key and logs out only if that check fails. Nothing here checks it, so a run of
+    #  `-404` past the limit stands in for the check and stops the session:
+    #  https://github.com/tdlib/td/blob/d1085f9cebc5a62379991ae1652673954f229c1f/td/telegram/net/ConnectionCreator.cpp#L106-L108
+    #  https://github.com/tdlib/td/blob/d1085f9cebc5a62379991ae1652673954f229c1f/td/telegram/net/ConnectionCreator.cpp#L571-L575
+    #  https://github.com/tdlib/td/blob/d1085f9cebc5a62379991ae1652673954f229c1f/td/telegram/net/Session.cpp#L629-L662
+    TRANSPORT_ERROR_RETRIES = 6
 
     # TDLib asks for a new pool when the pool is empty or the current salt has under a
     #  minute left, and never more often than once a minute. Both thresholds and the
@@ -628,9 +637,13 @@ class Session:
 
         self.ignore_count = 0
 
+        self._transport_error: int = 0
+        self._transport_error_count: int = 0
+        self._auth_key_gone = asyncio.Event()
+
         self.pending_acks: set[int] = set()
 
-        self.results: dict[int, Result] = {}
+        self.results = PendingRequests()
 
         self.stored_msg_ids: list[int] = []
         self.recent_msg_ids: list[int] = []
@@ -803,6 +816,8 @@ class Session:
         if task is None or task.done():
             if task is not None and not task.cancelled():
                 error = task.exception()
+                if isinstance(error, AuthKeyNotFound) and not self._auth_key_gone.is_set():
+                    raise ConnectionError("Session receiver got transport error 404") from error
                 if error is not None:
                     raise error
             raise ConnectionError("Session receiver stopped before readiness")
@@ -1069,12 +1084,10 @@ class Session:
 
         # Nothing re-sends a pending waiter's request, so no answer can arrive:
         #  failing each waiter here turns a silent `WAIT_TIMEOUT` into an immediate, accurate error.
-        for result in self.results.values():
-            if not result.event.is_set():
-                result.exception = TimeoutError("Session stopped before an answer arrived")
-                result.event.set()
-
-        self.results.clear()
+        if self._auth_key_gone.is_set():
+            self.results.fail_all(AuthKeyNotFound, message=_AUTH_KEY_NOT_FOUND_MESSAGE)
+        else:
+            self.results.fail_all(TimeoutError, message="Session stopped before an answer arrived")
 
         self.ping_task_event.set()
 
@@ -1143,6 +1156,67 @@ class Session:
             raise SessionCleanupError(failures, session=self)
         log.info("Session stopped")
 
+    def _give_up(self) -> None:
+        log.error(
+            "Stopping %s: transport error 404 on %s connections in a row, the server no longer knows its auth key",
+            self,
+            self._transport_error_count,
+        )
+
+        self._auth_key_gone.set()
+        self._must_stay_stopped = True
+        self.is_started.clear()
+        self.results.fail_all(AuthKeyNotFound, message=_AUTH_KEY_NOT_FOUND_MESSAGE)
+
+        if self.is_media:
+            self._leave_client()
+
+        # Not awaited: `stop()` waits for the receive worker, which is the caller.
+        asyncio.create_task(self.stop())
+
+    def _leave_client(self) -> None:
+        """Take a media session that gave up out of the client, so the next call gets a new one.
+
+        https://github.com/kurigram-org/kurigram/issues/565. Left in `Client.media_sessions`, the
+        stopped session is what `Client.get_session()` keeps handing out.
+        """
+        media_sessions = self.client.media_sessions
+
+        if media_sessions.get(self.dc_id) is self:
+            del media_sessions[self.dc_id]
+
+        # Off the home DC the key comes from the DC's session in `Client.sessions`, so a new media
+        #  session would borrow the same rejected key: that session goes too, and `get_session()`
+        #  then creates and exports a fresh key. On the home DC the key is the account's own and
+        #  is not in `Client.sessions`, so nothing else is touched.
+        dc_session = self.client.sessions.get(self.dc_id)
+
+        if dc_session is not None and dc_session.auth_key == self.auth_key:
+            del self.client.sessions[self.dc_id]
+            asyncio.create_task(dc_session.stop())
+
+    async def _wait_started_or_auth_key_gone(self) -> bool:
+        if not self.is_started.is_set() and not self._auth_key_gone.is_set():
+            waits = (
+                asyncio.create_task(self.is_started.wait()),
+                asyncio.create_task(self._auth_key_gone.wait()),
+            )
+            try:
+                await asyncio.wait(
+                    waits, timeout=self.WAIT_TIMEOUT, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                for wait in waits:
+                    wait.cancel()
+                await asyncio.gather(*waits, return_exceptions=True)
+        if self._auth_key_gone.is_set():
+            raise AuthKeyNotFound(_AUTH_KEY_NOT_FOUND_MESSAGE)
+        return self.is_started.is_set()
+
+    def _transport_retry_delay(self) -> float:
+        retry = min(self._transport_error_count, self.TRANSPORT_ERROR_RETRIES)
+        return self.RETRY_DELAY * 2 ** (retry - 1)
+
     async def restart(self):
         async with self.restart_lock:
             track_ingress = not self.is_media and not self._must_stay_stopped
@@ -1153,6 +1227,8 @@ class Session:
                 if self.stored_msg_ids:
                     self.recent_msg_ids = self.stored_msg_ids[:30]
                 await self._stop()
+                if self._transport_error_count and not self._must_stay_stopped:
+                    await asyncio.sleep(self._transport_retry_delay())
                 if self._must_stay_stopped:
                     if track_ingress:
                         record_ingress(self.client, "reconnect_failed")
@@ -1210,7 +1286,7 @@ class Session:
                     break
                 if self._restart_requested or not self.is_started.is_set():
                     raise ConnectionError("Session lost readiness during reconnect")
-            except (AuthKeyDuplicated, Unauthorized) as error:
+            except (AuthKeyDuplicated, AuthKeyNotFound, Unauthorized) as error:
                 self._log_lifecycle(
                     "reconnect-aborted",
                     attempt,
@@ -1223,19 +1299,25 @@ class Session:
             except Exception as e:
                 cause = e.__cause__ if e.__cause__ is not None else e
                 failure = (type(e), type(cause), self._startup_phase, _safe_error_detail(e))
+                # restart() already backs off after stopping a rejected transport.
+                # Do not also sleep the generic reconnect delay for the same failure.
+                transport_backoff = (
+                    self._transport_error_count > 0 and self.state is SessionState.STOPPED
+                )
                 self._log_lifecycle(
                     "reconnect-backoff",
                     attempt,
                     e,
                     True,
-                    retry_delay,
+                    self._transport_retry_delay() if transport_backoff else retry_delay,
                     level=logging.ERROR if failure != last_failure else logging.WARNING,
                     trigger=trigger,
                     trigger_code=trigger_code,
                 )
                 last_failure = failure
-                await asyncio.sleep(retry_delay)
-                retry_delay = min(retry_delay * 2, self.RESTART_RETRY_MAX_DELAY)
+                if not transport_backoff:
+                    await asyncio.sleep(retry_delay)
+                    retry_delay = min(retry_delay * 2, self.RESTART_RETRY_MAX_DELAY)
             else:
                 self._log_lifecycle("reconnect-ready", attempt, restart_active=True)
                 return
@@ -1275,6 +1357,9 @@ class Session:
             log.info("Restarting session due to - %s - %s", e.__class__.__name__, e)
             self.schedule_restart("unpack")
             return
+
+        # A packet that decrypts proves the server still knows the key.
+        self._transport_error_count = 0
 
         messages = data.body.messages if isinstance(data.body, MsgContainer) else [data]
 
@@ -1391,19 +1476,32 @@ class Session:
                             ranges=ranges,
                         )
 
-            if msg_id in self.results:
-                self.results[msg_id].value = getattr(msg.body, "result", msg.body)
-                self.results[msg_id].event.set()
+            self.results.resolve(msg_id, answer=getattr(msg.body, "result", msg.body))
 
+        # Acks never ride along with a query here, so they go out on their own: from here once
+        #  `ACKS_THRESHOLD` are owed, and from `ping_worker` whatever a quiet session owes.
+        #  https://core.telegram.org/mtproto/service_messages_about_messages#acknowledgment-of-receipt
         if len(self.pending_acks) >= self.ACKS_THRESHOLD:
-            log.debug("Sending %s acks", len(self.pending_acks))
+            await self._send_acks()
 
-            try:
-                await self.send(raw.types.MsgsAck(msg_ids=list(self.pending_acks)), False)
-            except OSError:
-                pass
-            else:
-                self.pending_acks.clear()
+    async def _send_acks(self) -> None:
+        """Acknowledge every server message in `pending_acks`"""
+        if not self.pending_acks:
+            return
+
+        msg_ids = list(self.pending_acks)
+
+        log.debug("Sending %s acks", len(msg_ids))
+
+        try:
+            await self.send(raw.types.MsgsAck(msg_ids=msg_ids), False)
+        except OSError:
+            pass
+        else:
+            # Only what was sent: another `handle_packet` may have queued ids during the
+            #  `await`, and an id dropped before it is acked is re-sent by the server to the
+            #  next connection: https://core.telegram.org/mtproto/description#content-related-message
+            self.pending_acks.difference_update(msg_ids)
 
     def _current_salt(self, server_time: float) -> int:
         """Get the salt valid at `server_time`, dropping the ones it has passed"""
@@ -1465,6 +1563,11 @@ class Session:
             except RPCError:
                 pass
 
+            # A send can itself initiate stop. Do not start another round trip
+            # on the closing transport, even when this worker owns the stop.
+            if self.ping_task_event.is_set() or self._must_stay_stopped:
+                break
+
             try:
                 await self._update_future_salts()
 
@@ -1473,6 +1576,14 @@ class Session:
             #  that never came as `TimeoutError`, which is an `OSError`.
             except (OSError, RPCError, BadMsgNotification) as e:
                 log.info("Could not get future salts - %s - %s", e.__class__.__name__, e)
+
+            if self.ping_task_event.is_set() or self._must_stay_stopped:
+                break
+
+            # A `Pong` needs no ack, so pings never bring `pending_acks` to `ACKS_THRESHOLD`,
+            #  and in a quiet session only this call sends what is owed:
+            #  https://core.telegram.org/mtproto/service_messages#ping-messages-ping-pong
+            await self._send_acks()
 
         log.info("PingTask stopped")
 
@@ -1486,35 +1597,31 @@ class Session:
 
                 if packet is None or len(packet) == 4:
                     if packet:
+                        if asyncio.current_task() is not self.recv_task or self._must_stay_stopped:
+                            break
                         error_code = -Int.read(BytesIO(packet))
                         reason = f"recv-transport:{error_code}"
-                        error_msg = "unknown error"
-
-                        if error_code == 404:
-                            raise AuthKeyNotFound(
-                                "Auth key not found in the system. Try again or delete your session file "
-                                "and log in again with your phone number or bot token."
-                            )
-
-                        try:
-                            if error_code == 429:
-                                raise TransportFlood(
-                                    "Transport flood. Please slow down your requests."
-                                )
-                            elif error_code == 444:
-                                raise InvalidDC(
-                                    "Invalid data center. Please check your configuration."
-                                )
-                        except TransportError as e:
-                            error_msg = str(e)
-
+                        error_msg = _TRANSPORT_ERRORS.get(error_code, "unknown error")
                         log.warning("Server sent transport error: %s (%s)", error_code, error_msg)
+                        if error_code != self._transport_error:
+                            self._transport_error = error_code
+                            self._transport_error_count = 0
+                        self._transport_error_count += 1
+                        if error_code == 404:
+                            if self._transport_error_count > self.TRANSPORT_ERROR_RETRIES:
+                                self._give_up()
+                            # Keep the worker diagnostic, but a transient 404 must not
+                            # permanently fail callers waiting for a reconnect.
+                            raise AuthKeyNotFound(_AUTH_KEY_NOT_FOUND_MESSAGE)
                     break
 
                 self._create_tracked_task(self.handle_packet(packet))
         except asyncio.CancelledError:
             reason = "recv-cancelled"
             failure = ConnectionError("Session receiver was cancelled")
+            raise
+        except AuthKeyNotFound:
+            failure = ConnectionError("Session receiver got transport error 404")
             raise
         except Exception as error:
             failure = error
@@ -1540,13 +1647,7 @@ class Session:
         message = await self.msg_factory.create(data)
         msg_id = message.msg_id
 
-        # Held locally as well: `_stop()` empties `self.results` when it fails the
-        #  pending waiters, so the dict entry may be gone by the time the wait ends.
-        pending_result: Result | None = None
-
-        if wait_response:
-            pending_result = Result()
-            self.results[msg_id] = pending_result
+        pending = self.results.add(msg_id, Result()) if wait_response else None
 
         try:
             log.debug("Sent: %s", message)
@@ -1608,42 +1709,30 @@ class Session:
                     raise PublicationUnconfirmed(msg)
             await self.connection.send(payload)
 
-            if pending_result is not None:
-                try:
-                    await asyncio.wait_for(pending_result.event.wait(), timeout)
-                except asyncio.TimeoutError:
-                    pass
+            if pending is None:
+                return None
+
+            result = await self.results.wait(pending, timeout=timeout)
         finally:
-            # Cancellation or failure can happen at any await after registration.
-            # Stop may already have cleared this entry; never remove another owner.
-            if pending_result is not None and self.results.get(msg_id) is pending_result:
-                self.results.pop(msg_id)
+            if pending is not None:
+                self.results.discard(msg_id, result=pending)
 
-        if pending_result is not None:
-            if pending_result.exception is not None:
-                raise pending_result.exception
+        if isinstance(result, raw.types.RpcError):
+            if isinstance(
+                data, (raw.functions.InvokeWithoutUpdates, raw.functions.InvokeWithTakeout)
+            ):
+                data = data.query
 
-            result = pending_result.value
+            RPCError.raise_it(result, type(data))
 
-            if result is None:
-                raise TimeoutError("Request timed out")
+        if isinstance(result, raw.types.BadMsgNotification):
+            raise BadMsgNotification(result.error_code)
 
-            if isinstance(result, raw.types.RpcError):
-                if isinstance(
-                    data, (raw.functions.InvokeWithoutUpdates, raw.functions.InvokeWithTakeout)
-                ):
-                    data = data.query
+        # `handle_packet` has already taken the new salt, so this only re-sends.
+        if isinstance(result, raw.types.BadServerSalt):
+            return await self.send(data, wait_response, timeout)
 
-                RPCError.raise_it(result, type(data))
-
-            if isinstance(result, raw.types.BadMsgNotification):
-                raise BadMsgNotification(result.error_code)
-
-            # `handle_packet` has already taken the new salt, so this only re-sends.
-            if isinstance(result, raw.types.BadServerSalt):
-                return await self.send(data, wait_response, timeout)
-
-            return result
+        return result
 
     async def invoke(
         self,
@@ -1712,23 +1801,10 @@ class Session:
                 raise RuntimeError("album_publication_session_changed")
             retries = 1
 
-        try:
-            await asyncio.wait_for(self.is_started.wait(), self.WAIT_TIMEOUT)
-
-        # Carrying on instead reaches `send()`, which reads `self.connection.protocol` on a
-        #  session whose `connection` is still `None`: `AttributeError: 'NoneType' object has
-        #  no attribute 'protocol'`, naming neither the session nor the query.
-        except asyncio.TimeoutError as e:
-            raise SessionNotReady(self, query_name, prior_send_attempted=False) from e
         prior_send_attempted = False
         for attempt in range(1, retries + 1):
-            # A failed send can wake up while restart() is still reconnecting.
-            try:
-                await asyncio.wait_for(self.is_started.wait(), self.WAIT_TIMEOUT)
-            except asyncio.TimeoutError as e:
-                raise SessionNotReady(
-                    self, query_name, prior_send_attempted=prior_send_attempted
-                ) from e
+            if not await self._wait_started_or_auth_key_gone():
+                raise SessionNotReady(self, query_name, prior_send_attempted=prior_send_attempted)
 
             try:
                 if scoped_publication and policy is not None:
@@ -1744,13 +1820,6 @@ class Session:
                 if scoped_publication or amount is None or amount > sleep_threshold >= 0:
                     raise
 
-                log.warning(
-                    '[%s] Waiting for %s seconds before continuing (required by "%s")',
-                    self.client.name,
-                    amount,
-                    query_name,
-                )
-
                 if getattr(self, "is_media", False) and getattr(self, "client", None) is not None:
                     dc_id = getattr(self, "dc_id", None)
                     if dc_id is not None:
@@ -1763,10 +1832,22 @@ class Session:
                             asyncio.get_running_loop().time() + amount,
                         )
 
+                if attempt == retries:
+                    break
+
+                log.warning(
+                    '[%s] Waiting for %s seconds before continuing (required by "%s")',
+                    self.client.name,
+                    amount,
+                    query_name,
+                )
                 await asyncio.sleep(amount)
             except BadMsgNotification as e:
                 if scoped_publication or e.code not in BadMsgNotification.RESENDABLE_CODES:
                     raise
+
+                if attempt == retries:
+                    break
 
                 log.warning(
                     '[%s] Resending "%s" (attempt %s) due to: %s',
@@ -1790,6 +1871,9 @@ class Session:
                     raise
                 if scoped_publication:
                     raise
+                if attempt == retries:
+                    break
+
                 # `TCP.send` raises a bare `TimeoutError`, an `OSError` whose `str()` is
                 #  empty, so without the `repr` fallback the line would end at "due to: ".
                 #  `pyrogram/connection/transport/tcp/tcp.py:505`.

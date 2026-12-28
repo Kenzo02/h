@@ -50,7 +50,7 @@ class Connect:
         self._rebuild_loop_bound_state()
 
         try:
-            await self.load_session()
+            initial_salt = await self.load_session()
 
             server_address = await self.storage.server_address()
 
@@ -65,6 +65,7 @@ class Connect:
                 export_authorization=False,
                 temporary=True,
                 order_fallback_endpoints=True,
+                initial_salt=initial_salt,
             )
             self.is_connected = True
 

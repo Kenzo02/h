@@ -20,6 +20,7 @@
 
 from __future__ import annotations as _annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -291,4 +292,33 @@ async def test_update_usernames_concurrent_external_write_does_not_adopt_stale_o
         assert (await storage.get_peer_by_username("bob")).user_id == 202
     finally:
         ext.close()
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_a_save_that_meets_a_reader_lock_keeps_the_writes(tmp_path: Path) -> None:
+    storage = SQLiteStorage("locked", tmp_path)
+
+    await storage.open()
+    await storage.save()
+
+    storage.conn.execute("PRAGMA busy_timeout = 0")
+    await storage.update_peers([(42, 1, "user", None)])
+
+    reader = sqlite3.connect(tmp_path / "locked.session", isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM peers").fetchone()
+
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            await storage.save()
+    finally:
+        reader.execute("COMMIT")
+
+    await storage.save()
+
+    try:
+        assert reader.execute("SELECT id FROM peers").fetchall() == [(42,)]
+    finally:
+        reader.close()
         await storage.close()

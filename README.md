@@ -3,10 +3,16 @@
 This fork of [Kurigram](https://github.com/kurigram-org/kurigram) is used by UserBot
 and related Telegram services. The Python import remains `pyrogram`.
 
-Python **3.10 or newer** is required. Package version `2.2.28.post1` integrates
-maintained upstream `main` through Telegram Layer 236 with this fork's
+Python **3.10 or newer** is required. Package version `2.2.28.post2` integrates
+maintained upstream `main` through Telegram Layer 238 with this fork's
 compatibility and runtime fixes. The package version alone does not prove that
 an artifact has been published or deployed.
+
+## Changes from 2.2.28.post1
+
+- Integrate upstream `84e79206` with the fork’s DC failover, update custody and large-file transfers.
+- Keep inaccessible replies optional and retain the original message when its peer is missing.
+- Layer 238 does not change the rich-message request or guarantee that Telegram accepts it.
 
 ## Changes from 2.2.26.post16
 
