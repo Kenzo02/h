@@ -25,6 +25,7 @@ import bisect
 import logging
 import os
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -606,6 +607,12 @@ class Session:
         self.test_mode = test_mode
         self.is_media = is_media
         self.is_cdn = is_cdn
+        source = (
+            client.sessions.get(dc_id)
+            if is_media and dc_id != getattr(client.session, "dc_id", None)
+            else None
+        )
+        self._media_source = weakref.ref(source) if source is not None else None
         self.fallback_endpoints = tuple(
             dict.fromkeys(((server_address, port),) + tuple(fallback_endpoints or ()))
         )
@@ -639,6 +646,7 @@ class Session:
 
         self._transport_error: int = 0
         self._transport_error_count: int = 0
+        self._transport_backoff_consumed = False
         self._auth_key_gone = asyncio.Event()
 
         self.pending_acks: set[int] = set()
@@ -1164,36 +1172,53 @@ class Session:
         )
 
         self._auth_key_gone.set()
-        self._must_stay_stopped = True
-        self.is_started.clear()
         self.results.fail_all(AuthKeyNotFound, message=_AUTH_KEY_NOT_FOUND_MESSAGE)
 
-        if self.is_media:
-            self._leave_client()
+        self._leave_client()
+        self._schedule_terminal_stop()
 
+    def _schedule_terminal_stop(self) -> None:
         # Not awaited: `stop()` waits for the receive worker, which is the caller.
-        asyncio.create_task(self.stop())
+        retiring = self.client._retiring_sessions
+        if self in retiring:
+            return
+        self._must_stay_stopped = True
+        self.is_started.clear()
+
+        def settled(task: asyncio.Task) -> None:
+            error = asyncio.CancelledError() if task.cancelled() else task.exception()
+            if error is None or self.state is SessionState.STOPPED:
+                retiring.pop(self, None)
+            if error is not None:
+                self._log_lifecycle(
+                    "terminal-cleanup",
+                    self._transport_error_count,
+                    error,
+                    trigger="recv-transport",
+                    trigger_code=404,
+                )
+
+        retiring[self] = asyncio.create_task(self.stop())
+        retiring[self].add_done_callback(settled)
 
     def _leave_client(self) -> None:
-        """Take a media session that gave up out of the client, so the next call gets a new one.
+        """Retire only the rejected cache generation, never the account session."""
+        sessions = self.client.media_sessions if self.is_media else self.client.sessions
+        if sessions.get(self.dc_id) is not self or self.client.session is self:
+            return
+        del sessions[self.dc_id]
 
-        https://github.com/kurigram-org/kurigram/issues/565. Left in `Client.media_sessions`, the
-        stopped session is what `Client.get_session()` keeps handing out.
-        """
-        media_sessions = self.client.media_sessions
-
-        if media_sessions.get(self.dc_id) is self:
-            del media_sessions[self.dc_id]
-
-        # Off the home DC the key comes from the DC's session in `Client.sessions`, so a new media
-        #  session would borrow the same rejected key: that session goes too, and `get_session()`
-        #  then creates and exports a fresh key. On the home DC the key is the account's own and
-        #  is not in `Client.sessions`, so nothing else is touched.
-        dc_session = self.client.sessions.get(self.dc_id)
-
-        if dc_session is not None and dc_session.auth_key == self.auth_key:
+        # A cached media session can retire its own secondary source, not a
+        # replacement that happens to use the same key or the home session.
+        dc_session = self._media_source() if self._media_source is not None else None
+        if (
+            dc_session is not None
+            and self.client.sessions.get(self.dc_id) is dc_session
+            and dc_session is not self.client.session
+            and dc_session.auth_key == self.auth_key
+        ):
             del self.client.sessions[self.dc_id]
-            asyncio.create_task(dc_session.stop())
+            dc_session._schedule_terminal_stop()
 
     async def _wait_started_or_auth_key_gone(self) -> bool:
         if not self.is_started.is_set() and not self._auth_key_gone.is_set():
@@ -1213,7 +1238,9 @@ class Session:
             raise AuthKeyNotFound(_AUTH_KEY_NOT_FOUND_MESSAGE)
         return self.is_started.is_set()
 
-    def _transport_retry_delay(self) -> float:
+    def _transport_retry_delay(self) -> float | None:
+        if not self._transport_error_count or self._transport_backoff_consumed:
+            return None
         retry = min(self._transport_error_count, self.TRANSPORT_ERROR_RETRIES)
         return self.RETRY_DELAY * 2 ** (retry - 1)
 
@@ -1227,8 +1254,10 @@ class Session:
                 if self.stored_msg_ids:
                     self.recent_msg_ids = self.stored_msg_ids[:30]
                 await self._stop()
-                if self._transport_error_count and not self._must_stay_stopped:
-                    await asyncio.sleep(self._transport_retry_delay())
+                delay = self._transport_retry_delay()
+                if delay is not None and not self._must_stay_stopped:
+                    await asyncio.sleep(delay)
+                    self._transport_backoff_consumed = True
                 if self._must_stay_stopped:
                     if track_ingress:
                         record_ingress(self.client, "reconnect_failed")
@@ -1299,23 +1328,21 @@ class Session:
             except Exception as e:
                 cause = e.__cause__ if e.__cause__ is not None else e
                 failure = (type(e), type(cause), self._startup_phase, _safe_error_detail(e))
-                # restart() already backs off after stopping a rejected transport.
-                # Do not also sleep the generic reconnect delay for the same failure.
-                transport_backoff = (
-                    self._transport_error_count > 0 and self.state is SessionState.STOPPED
-                )
+                # Only a new rejection pays its delay in restart(). An unrelated
+                # connect failure keeps the rejection streak, not its spent delay.
+                transport_delay = self._transport_retry_delay()
                 self._log_lifecycle(
                     "reconnect-backoff",
                     attempt,
                     e,
                     True,
-                    self._transport_retry_delay() if transport_backoff else retry_delay,
+                    transport_delay if transport_delay is not None else retry_delay,
                     level=logging.ERROR if failure != last_failure else logging.WARNING,
                     trigger=trigger,
                     trigger_code=trigger_code,
                 )
                 last_failure = failure
-                if not transport_backoff:
+                if transport_delay is None:
                     await asyncio.sleep(retry_delay)
                     retry_delay = min(retry_delay * 2, self.RESTART_RETRY_MAX_DELAY)
             else:
@@ -1607,6 +1634,7 @@ class Session:
                             self._transport_error = error_code
                             self._transport_error_count = 0
                         self._transport_error_count += 1
+                        self._transport_backoff_consumed = False
                         if error_code == 404:
                             if self._transport_error_count > self.TRANSPORT_ERROR_RETRIES:
                                 self._give_up()

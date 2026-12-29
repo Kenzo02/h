@@ -50,13 +50,18 @@ class Disconnect:
         # Connect can fail after opening storage, but before publishing a main
         # session or setting is_connected. Its rollback owns these resources too.
         failures = await self._stop_auxiliary_sessions(only_active=True)
-        if self.session is not None:
+        # Join the underlying stop, not its callback task: a disconnect handler
+        # can itself reenter shutdown. Retiring resources are not cache entries.
+        retiring = list(self._retiring_sessions)
+        if self.session is not None and self.session not in retiring:
+            retiring.append(self.session)
+        for session in retiring:
             try:
-                await self.session.stop()
+                await session.stop()
             except SessionCleanupError as error:
                 failures.extend(error.failures)
 
-        sessions = [self.session, *self.media_sessions.values(), *self.sessions.values()]
+        sessions = [*retiring, *self.media_sessions.values(), *self.sessions.values()]
         # A stopped transport does not imply a worker requesting its own stop
         # has returned. Storage must stay open while any such worker can use it.
         if (

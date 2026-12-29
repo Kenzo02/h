@@ -112,7 +112,7 @@ class Terminate:
                 except (Exception, asyncio.CancelledError) as error:
                     failures.append((f"{kind}-{dc_id}", error))
                 else:
-                    if not session._has_live_workers():
+                    if sessions.get(dc_id) is session and not session._has_live_workers():
                         sessions.pop(dc_id, None)
 
         return failures

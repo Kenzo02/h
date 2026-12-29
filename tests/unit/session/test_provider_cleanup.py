@@ -315,6 +315,25 @@ def assert_native_stopped(sdk):
         c.storage.conn.execute("SELECT 1")
 
 
+async def test_public_stop_drains_rejected_transport_before_closing_storage(sdk):
+    first = sdk.first
+    first.TRANSPORT_ERROR_RETRIES = 0
+    first.connection.block_close = True
+    await first.connection.incoming.put((-404).to_bytes(4, "little", signed=True))
+    await asyncio.wait_for(first.connection.close_entered.wait(), 2)
+    stopping = asyncio.create_task(sdk.client.stop())
+    try:
+        await asyncio.wait_for(sdk.sessions[1].connection.close_entered.wait(), 2)
+        done, _ = await asyncio.wait({stopping}, timeout=0.05)
+        assert not done
+        assert await sdk.client.storage.api_id() == 1
+    finally:
+        first.connection.close_release.set()
+        await asyncio.wait_for(stopping, 2)
+    assert first.connection.close_calls == 1
+    assert_native_stopped(sdk)
+
+
 async def test_public_stop_real_ping_send_longer_than_worker_grace(sdk, monkeypatch):
     first = sdk.first
     first.ping_task.cancel()

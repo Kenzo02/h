@@ -50,7 +50,7 @@ from pyrogram.errors import (
 )
 from pyrogram.file_id import FileId, FileType
 from pyrogram.raw.core import Bool, FutureSalt, FutureSalts, Long, Message, TLObject
-from pyrogram.session.session import Session, SessionCleanupError, SessionState
+from pyrogram.session.session import AuthKeyNotFound, Session, SessionCleanupError, SessionState
 
 FIXTURE: Final = b"offline fixture media"
 AUTH_KEY: Final = bytes(256)
@@ -521,6 +521,137 @@ async def test_active_reconnect_and_backoff_keep_same_cache_owner(h):
     assert await h.media() is session
     h.modes[(DC, True)] = "ok"
     await asyncio.wait_for(session.restart_task, 2)
+    assert await h.download() == FIXTURE
+
+
+@pytest.mark.parametrize("code", [404, 429])
+async def test_connect_failures_after_transport_rejection_back_off_once_per_attempt(
+    h, monkeypatch, code, caplog
+):
+    session = await h.media()
+    h.modes[(DC, True)] = "secret_error"
+    session.RESTART_RETRY_MAX_DELAY = 4
+    sleep = asyncio.sleep
+    delays = []
+
+    async def record_delay(seconds):
+        if asyncio.current_task() is session.restart_task and seconds:
+            delays.append((len(h.transports), seconds))
+            if len(delays) == 5:
+                h.modes[(DC, True)] = "ok"
+            assert len(delays) <= 5
+            await sleep(0)
+        else:
+            await sleep(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", record_delay)
+    await session.connection.incoming.put((-code).to_bytes(4, "little", signed=True))
+    await wait_until(lambda: session.restart_task is not None)
+    await asyncio.wait_for(session.restart_task, 2)
+    assert delays == [(2, 1), (3, 1), (4, 2), (5, 4), (6, 4)]
+    assert "retry_delay=4" in caplog.text and "token=secret" not in caplog.text
+    assert all(w.closed for w in h.transports[1:-1])
+    assert await h.download() == FIXTURE
+
+
+@pytest.fixture
+def secondary_dc(monkeypatch):
+    async def fixture_key(self):
+        return AUTH_KEY
+
+    monkeypatch.setattr("pyrogram.client.Auth.create", fixture_key)
+    return 4
+
+
+async def test_terminal_secondary_rejection_releases_only_its_generation(h, secondary_dc):
+    old = await h.client.get_session(secondary_dc)
+    old.TRANSPORT_ERROR_RETRIES = 1
+    old.RETRY_DELAY = 0.01
+    rejected = (-404).to_bytes(4, "little", signed=True)
+    original = h.factory
+
+    def reject_reconnect(**kwargs):
+        wire = original(**kwargs)
+        wire.incoming.put_nowait(rejected)
+        wire.block_close = True
+        return wire
+
+    h.client.connection_factory = reject_reconnect
+    await old.connection.incoming.put(rejected)
+    await wait_until(lambda: old.connection.block_close and old.connection.close_entered.is_set())
+    h.client.connection_factory = original
+    try:
+        with pytest.raises(AuthKeyNotFound):
+            await asyncio.wait_for(old.invoke(raw.functions.help.GetConfig()), 2)
+        replacement = await asyncio.wait_for(h.client.get_session(secondary_dc), 2)
+        assert replacement is not old
+    finally:
+        old.connection.close_release.set()
+        await asyncio.wait_for(old.restart_task, 2)
+    await wait_until(lambda: old.state is SessionState.STOPPED)
+    assert old.connection.closed and not old._has_live_workers()
+    assert await h.client.get_session(secondary_dc) is replacement
+    assert isinstance(await replacement.invoke(raw.functions.help.GetConfig()), raw.types.Config)
+    await h.main_control()
+
+
+async def test_media_never_publishes_a_replaced_source_during_startup(h, secondary_dc, caplog):
+    await h.client.get_session(secondary_dc)
+    storage = h.client.storage
+    original = storage.test_mode
+
+    async def replace_source():
+        storage.test_mode = original
+        del h.client.sessions[secondary_dc]
+        await h.client.get_session(secondary_dc)
+        return True
+
+    storage.test_mode = replace_source
+    with pytest.raises(ConnectionError):
+        await asyncio.wait_for(h.media(secondary_dc), 2)
+    assert secondary_dc not in h.client.media_sessions
+    assert "phase=media-source-changed" in caplog.text
+    assert (await h.media(secondary_dc)).is_started.is_set()
+
+
+@pytest.mark.parametrize("replace_media", [False, True])
+async def test_late_media_rejection_cannot_stop_a_same_key_successor(h, secondary_dc, replace_media):
+    old = await h.media(secondary_dc)
+    if replace_media:
+        del h.client.media_sessions[secondary_dc]
+        replacement = await h.media(secondary_dc)
+    else:
+        del h.client.sessions[secondary_dc]
+    control = await h.client.get_session(secondary_dc)
+    old.TRANSPORT_ERROR_RETRIES = 0
+    await old.connection.incoming.put((-404).to_bytes(4, "little", signed=True))
+    await wait_until(lambda: old.state is SessionState.STOPPED)
+    assert h.client.sessions.get(secondary_dc) is control and control.is_started.is_set()
+    if replace_media:
+        assert await h.media(secondary_dc) is replacement and replacement.is_started.is_set()
+    await h.main_control()
+
+
+async def test_cancelled_termination_does_not_detach_a_replacement(h):
+    async def save():
+        pass
+
+    old = await h.media()
+    old.connection.block_close = True
+    h.client.is_initialized = True
+    h.client.storage.save = save
+    terminating = asyncio.create_task(h.client.terminate())
+    try:
+        await asyncio.wait_for(old.connection.close_entered.wait(), 2)
+        terminating.cancel()
+        del h.client.media_sessions[DC]
+        replacement = await h.media()
+    finally:
+        old.connection.close_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(terminating, 2)
+    assert old.connection.closed
+    assert h.client.media_sessions.get(DC) is replacement
     assert await h.download() == FIXTURE
 
 

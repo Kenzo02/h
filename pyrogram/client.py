@@ -571,6 +571,8 @@ class Client(Methods):
 
         self.sessions = {}
         self.media_sessions = {}
+        # Rejected sessions are no longer borrowable, but shutdown still owns them.
+        self._retiring_sessions: dict[Session, asyncio.Task] = {}
         # Failed owned upload transports stay reachable, never in the borrowed cache.
         self._failed_upload_sessions: set[Session] = set()
         self.sessions_lock = asyncio.Lock()
@@ -2411,7 +2413,8 @@ class Client(Methods):
 
             phase = "auth-key"
             if is_media:
-                auth_key = (await self.get_session(dc_id)).auth_key
+                media_source = await self.get_session(dc_id)
+                auth_key = media_source.auth_key
             else:
                 if is_cdn:
                     await self.load_cdn_public_keys()
@@ -2437,6 +2440,12 @@ class Client(Methods):
             # Reuse its owned session instead of replacing a live generation.
             if not temporary and sessions.get(dc_id):
                 return sessions[dc_id]
+
+            # Storage can yield after borrowing. Never publish media under a
+            # successor's generation, even if both controls used the same key.
+            if is_media and not is_current_dc and self.sessions.get(dc_id) is not media_source:
+                phase = "media-source-changed"
+                raise ConnectionError("Secondary session changed before media startup")
 
             session = Session(
                 self,
