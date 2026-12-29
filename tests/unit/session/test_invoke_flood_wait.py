@@ -75,6 +75,15 @@ async def test_flood_wait_with_no_parsed_seconds_reraises() -> None:
 
 
 @pytest.mark.asyncio
+async def test_final_short_wait_preserves_the_provider_deadline() -> None:
+    session = _Session(seconds=3)
+    with pytest.raises(FloodWait) as caught:
+        await session.invoke(_Query(), retries=1, sleep_threshold=10)
+    assert caught.value.seconds == 3
+    assert session.send_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_flood_wait_past_threshold_reraises() -> None:
     session = _Session(seconds=999)
 

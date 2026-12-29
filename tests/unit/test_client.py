@@ -46,7 +46,7 @@ from pyrogram import Client, StopTransmission, enums, filters, raw
 from pyrogram.client import _check_cdn_chunk, _plugin_handlers
 from pyrogram.connection.proxy import HTTPProxy, SOCKS5Proxy
 from pyrogram.crypto import rsa
-from pyrogram.errors import CDNFileHashMismatch, IncompleteDownload, PeerIdInvalid
+from pyrogram.errors import CDNFileHashMismatch, IncompleteDownload, PeerIdInvalid, VolumeLocNotFound
 from pyrogram.file_id import FileId, FileType
 from pyrogram.handlers import MessageHandler
 from tests.unit.cdn import (
@@ -1051,6 +1051,25 @@ async def test_a_corrupt_cdn_part_is_refused_when_its_hash_came_late() -> None:
     with pytest.raises(CDNFileHashMismatch):
         async with aclosing(downloader.get_file(_document_file_id(), 2 * CDN_HASH_PART)) as chunks:
             await anext(chunks)
+
+
+@pytest.mark.parametrize("missing_at", [0, _CHUNK_SIZE])
+async def test_missing_cdn_volume_is_not_eof(missing_at: int) -> None:
+    payload = bytes(range(251)) * 5000
+
+    class MissingVolume(CdnNetwork):
+        async def _cdn_answer(self, query):
+            if query.offset == missing_at:
+                raise VolumeLocNotFound
+            return await super()._cdn_answer(query)
+
+    network = MissingVolume(payload)
+    downloader = Downloader(b"")
+    downloader.get_session = network.get_session
+    async with aclosing(downloader.get_file(_document_file_id(), 0, 2)) as chunks:
+        downloaded = b"".join([chunk async for chunk in chunks])
+    assert downloaded == payload
+    assert [(r.offset, r.cdn_supported) for r in network.file_requests][:2] == [(0, True), (missing_at, False)]
 
 
 async def test_a_cdn_that_drops_the_file_token_hands_the_rest_to_the_file_dc() -> None:

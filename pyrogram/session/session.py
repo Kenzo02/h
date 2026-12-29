@@ -1171,13 +1171,14 @@ class Session:
             self._transport_error_count,
         )
 
-        self._auth_key_gone.set()
-        self.results.fail_all(AuthKeyNotFound, message=_AUTH_KEY_NOT_FOUND_MESSAGE)
-
         self._leave_client()
         self._schedule_terminal_stop()
 
     def _schedule_terminal_stop(self) -> None:
+        # Both the rejected transport and its paired secondary must wake
+        # startup and RPC waiters before asynchronous shutdown can race them.
+        self._auth_key_gone.set()
+        self.results.fail_all(AuthKeyNotFound, message=_AUTH_KEY_NOT_FOUND_MESSAGE)
         # Not awaited: `stop()` waits for the receive worker, which is the caller.
         retiring = self.client._retiring_sessions
         if self in retiring:
@@ -1326,6 +1327,8 @@ class Session:
                 )
                 return
             except Exception as e:
+                if self._must_stay_stopped:
+                    break
                 cause = e.__cause__ if e.__cause__ is not None else e
                 failure = (type(e), type(cause), self._startup_phase, _safe_error_detail(e))
                 # Only a new rejection pays its delay in restart(). An unrelated
@@ -1861,7 +1864,7 @@ class Session:
                         )
 
                 if attempt == retries:
-                    break
+                    raise
 
                 log.warning(
                     '[%s] Waiting for %s seconds before continuing (required by "%s")',

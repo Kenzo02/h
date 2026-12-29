@@ -605,6 +605,8 @@ async def test_a_media_session_that_gave_up_takes_the_session_it_borrowed_the_ke
 
     # Kept, a new media session would borrow the same rejected key.
     assert _DC_ID not in client.sessions
+    with pytest.raises(AuthKeyNotFound):
+        await asyncio.wait_for(dc_session._wait_started_or_auth_key_gone(), _NOT_DONE_TIMEOUT)
 
 
 async def test_a_media_session_that_gave_up_leaves_a_session_with_another_key() -> None:

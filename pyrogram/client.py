@@ -1891,10 +1891,10 @@ class Client(Methods):
                                     offset=offset_bytes,
                                     chunk=decrypted_chunk,
                                 )
-                            except VolumeLocNotFound:
-                                break
-                            except (FileTokenInvalid, RequestTokenInvalid):
-                                # A token expired: the rest of the file comes from its own DC.
+                            except (FileTokenInvalid, RequestTokenInvalid, VolumeLocNotFound) as exc:
+                                # A missing CDN volume is not EOF, even for unknown-size files.
+                                log.warning("CDN read failed dc=%s offset=%s error=%s action=resume_from_file_dc",
+                                            r.dc_id, offset_bytes, type(exc).__name__)
                                 #  https://core.telegram.org/cdn#possible-errors-and-their-meanings
                                 r = await fetch_part(offset_bytes)
                                 break
