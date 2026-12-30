@@ -31,6 +31,10 @@ from .text import parse_text_entities
 
 log = logging.getLogger(__name__)
 
+# A reply the user cannot read leaves only its own message without it,
+#  as `Message._parse` does for a single message.
+_UNREADABLE_REPLY = (ChannelPrivate, ChannelInvalid, MessageIdsEmpty, PeerIdInvalid)
+
 
 async def _fetch_reply(
     client: pyrogram.Client,
@@ -49,9 +53,7 @@ async def _fetch_reply(
             message_ids=reply_header.reply_to_msg_id,
             replies=replies - 1,
         )
-    # A reply in a chat the user cannot read leaves only that message without it,
-    #  as `Message._parse` does for a single message.
-    except (ChannelPrivate, ChannelInvalid, MessageIdsEmpty, PeerIdInvalid) as e:
+    except _UNREADABLE_REPLY as e:
         log.debug(
             "Reply %s in chat %s not fetched: %s",
             reply_header.reply_to_msg_id,
@@ -77,12 +79,17 @@ async def _fetch_replies(
     )
 
     if is_all_replies_in_same_chat:
-        fetched_replies = await client.get_messages(
-            chat_id=chat_id,
-            message_ids=list(messages_with_replies.keys()),
-            reply=True,
-            replies=replies - 1,
-        )
+        try:
+            fetched_replies = await client.get_messages(
+                chat_id=chat_id,
+                message_ids=list(messages_with_replies.keys()),
+                reply=True,
+                replies=replies - 1,
+            )
+        except _UNREADABLE_REPLY as e:
+            log.debug("Replies in chat %s not fetched: %s", chat_id, e)
+
+            return {}
 
         replies_by_id = {reply.id: reply for reply in fetched_replies}
 

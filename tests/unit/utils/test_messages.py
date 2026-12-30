@@ -25,7 +25,14 @@ from typing import TYPE_CHECKING, Final
 import pytest
 
 from pyrogram import raw, utils
-from pyrogram.errors import ChannelInvalid, ChannelPrivate, MessageIdsEmpty, RPCError
+from pyrogram.errors import (
+    ChannelInvalid,
+    ChannelPrivate,
+    FloodWait,
+    MessageIdsEmpty,
+    PeerIdInvalid,
+    RPCError,
+)
 
 if TYPE_CHECKING:
     from pyrogram import Client
@@ -114,29 +121,43 @@ async def test_a_reply_in_the_same_chat_is_fetched(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "reply_chat",
+    [
+        pytest.param(raw.types.PeerChannel(channel_id=_CHANNEL.id), id="another-chat"),
+        pytest.param(None, id="same-chat"),
+    ],
+)
+@pytest.mark.parametrize(
     "error",
     [
         pytest.param(ChannelPrivate(), id="channel-private"),
         pytest.param(ChannelInvalid(), id="channel-invalid"),
         pytest.param(MessageIdsEmpty(), id="message-ids-empty"),
+        pytest.param(PeerIdInvalid(), id="peer-id-invalid"),
+        pytest.param(FloodWait(7), id="flood-wait"),
     ],
 )
-async def test_an_unreadable_reply_in_another_chat_leaves_the_rest_of_the_batch(
+async def test_an_unreadable_reply_leaves_the_rest_of_the_batch_and_a_wait_reaches_the_caller(
     scripted_client: Client,
     telegram: TelegramDouble,
     error: RPCError,
+    reply_chat: raw.types.PeerChannel | None,
 ) -> None:
     telegram.answer = error
 
     header = raw.types.MessageReplyHeader(
-        reply_to_peer_id=raw.types.PeerChannel(channel_id=_CHANNEL.id),
+        reply_to_peer_id=reply_chat,
         reply_to_msg_id=5,
     )
+    batch = _batch([_message(10, reply_to=header), _message(11)])
 
-    parsed = await utils.parse_messages(
-        client=scripted_client,
-        messages=_batch([_message(10, reply_to=header), _message(11)]),
-    )
+    if isinstance(error, FloodWait):
+        with pytest.raises(FloodWait):
+            await utils.parse_messages(client=scripted_client, messages=batch)
+
+        return
+
+    parsed = await utils.parse_messages(client=scripted_client, messages=batch)
 
     assert [message.id for message in parsed] == [10, 11]
     assert parsed[0].reply_to_message is None
