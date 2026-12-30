@@ -20,7 +20,19 @@
 
 from __future__ import annotations as _annotations
 
+import base64
 from dataclasses import dataclass
+from hashlib import sha1
+from io import BytesIO
+from os import urandom
+from typing import Final
+
+from pyrogram import utils
+from pyrogram.crypto import aes
+from pyrogram.raw.core.primitives import Bytes
+
+# Every integer here, an RSA number or a DER length, is big-endian.
+_BIG_ENDIAN: Final[str] = "big"
 
 
 # `m` and `e` are RSA's own names for the modulus and the public exponent, which is
@@ -29,6 +41,66 @@ from dataclasses import dataclass
 class PublicKey:
     m: int
     e: int
+
+    @property
+    def fingerprint(self) -> int:
+        """The low 64 bits of SHA1 over the key as the TL type `rsa_public_key n:bytes e:bytes`.
+
+        https://core.telegram.org/mtproto/auth_key
+        """
+        serialized: bytes = Bytes(_unsigned_bytes(self.m)) + Bytes(_unsigned_bytes(self.e))
+        return int.from_bytes(sha1(serialized).digest()[-8:], "little", signed=True)
+
+
+def _unsigned_bytes(value: int) -> bytes:
+    return value.to_bytes((value.bit_length() + 7) // 8, _BIG_ENDIAN)
+
+
+def public_key_from_pem(pem: str) -> PublicKey:
+    """Read an RSA public key in the PKCS#1 PEM form `help.getCdnConfig` returns."""
+    body = "".join(line for line in pem.strip().splitlines() if not line.startswith("-----"))
+    der = BytesIO(base64.b64decode(body))
+
+    _read_der_header(der, tag=0x30)
+    modulus = int.from_bytes(_read_exactly(der, size=_read_der_header(der, tag=0x02)), _BIG_ENDIAN)
+    exponent = int.from_bytes(_read_exactly(der, size=_read_der_header(der, tag=0x02)), _BIG_ENDIAN)
+
+    return PublicKey(
+        m=modulus,
+        e=exponent,
+    )
+
+
+def _read_der_header(
+    der: BytesIO,
+    *,
+    tag: int,
+) -> int:
+    """Read one DER tag and length, and return the length."""
+    if _read_exactly(der, size=1) != bytes([tag]):
+        msg: str = "Not an RSA public key in PKCS#1 form"
+        raise ValueError(msg)
+
+    length = _read_exactly(der, size=1)[0]
+
+    if length & 0x80:
+        length = int.from_bytes(_read_exactly(der, size=length & 0x7F), _BIG_ENDIAN)
+
+    return length
+
+
+def _read_exactly(
+    der: BytesIO,
+    *,
+    size: int,
+) -> bytes:
+    data = der.read(size)
+
+    if len(data) != size:
+        msg: str = "Not an RSA public key in PKCS#1 form: the data ends early"
+        raise ValueError(msg)
+
+    return data
 
 
 # To get modulus and exponent:
@@ -260,3 +332,29 @@ def encrypt(data: bytes, fingerprint: int) -> bytes:
         server_public_keys[fingerprint].e,
         server_public_keys[fingerprint].m,
     ).to_bytes(256, "big")
+
+
+def encrypt_padded(
+    data: bytes,
+    *,
+    fingerprint: int,
+) -> bytes:
+    """Apply MTProto RSA_PAD to serialized inner data for req_DH_params.
+
+    https://core.telegram.org/mtproto/auth_key (step 4.1)
+    """
+    if len(data) > 144:
+        msg: str = "RSA_PAD input must be at most 144 bytes"
+        raise ValueError(msg)
+
+    modulus = server_public_keys[fingerprint].m
+    padded: bytes = data + urandom(192 - len(data))
+
+    while True:
+        temp_key = urandom(32)
+        data_with_hash: bytes = padded[::-1] + utils.sha256(temp_key + padded)
+        encrypted = aes.ige256_encrypt(data_with_hash, temp_key, bytes(32))
+        block: bytes = utils.xor(temp_key, utils.sha256(encrypted)) + encrypted
+
+        if int.from_bytes(block, _BIG_ENDIAN) < modulus:
+            return encrypt(block, fingerprint)

@@ -53,8 +53,11 @@ class Auth:
         port: int,
         test_mode: bool,
         fallback_endpoints: Iterable[tuple[str, int]] | None = None,
+        *,
+        is_cdn: bool = False,
     ):
         self.client = client
+        self._is_cdn = is_cdn
         self.dc_id = dc_id
         self.server_address = server_address
         self.port = port
@@ -149,19 +152,26 @@ class Auth:
                 server_nonce = res_pq.server_nonce
                 new_nonce = int.from_bytes(urandom(32), "little", signed=True)
 
-                data = raw.types.PQInnerData(
-                    pq=res_pq.pq,
-                    p=p.to_bytes(4, "big"),
-                    q=q.to_bytes(4, "big"),
-                    nonce=nonce,
-                    server_nonce=server_nonce,
-                    new_nonce=new_nonce,
-                ).write()
+                inner_data = {
+                    "pq": res_pq.pq,
+                    "p": p.to_bytes(4, "big"),
+                    "q": q.to_bytes(4, "big"),
+                    "nonce": nonce,
+                    "server_nonce": server_nonce,
+                    "new_nonce": new_nonce,
+                }
 
-                sha = sha1(data).digest()
-                padding = urandom(-(len(data) + len(sha)) % 255)
-                data_with_hash = sha + data + padding
-                encrypted_data = rsa.encrypt(data_with_hash, public_key_fingerprint)
+                if self._is_cdn:
+                    # A CDN DC refuses the older request that the other DCs still take.
+                    encrypted_data = rsa.encrypt_padded(
+                        raw.types.PQInnerDataDc(**inner_data, dc=self.dc_id).write(),
+                        fingerprint=public_key_fingerprint,
+                    )
+                else:
+                    data = raw.types.PQInnerData(**inner_data).write()
+                    sha = sha1(data).digest()
+                    padding = urandom(-(len(data) + len(sha)) % 255)
+                    encrypted_data = rsa.encrypt(sha + data + padding, public_key_fingerprint)
 
                 log.debug("Done encrypt data with RSA")
 
