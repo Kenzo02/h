@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING
 
 import pyrogram
 from pyrogram import raw, types, utils
-from pyrogram.errors import MessageIdsEmpty
 
 from ..object import Object
 
@@ -88,7 +87,7 @@ class SuggestedPostApproved(Object):
                     suggested_post_message = await client.get_messages(
                         chat_id=chat_id, message_ids=suggested_post_message_id
                     )
-                except MessageIdsEmpty:
+                except utils.UNREADABLE_REPLY:
                     pass
 
         return SuggestedPostApproved(

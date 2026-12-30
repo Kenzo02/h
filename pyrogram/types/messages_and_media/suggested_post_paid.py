@@ -22,7 +22,6 @@ from __future__ import annotations as _annotations
 
 import pyrogram
 from pyrogram import raw, types, utils
-from pyrogram.errors import MessageIdsEmpty
 
 from ..object import Object
 
@@ -87,7 +86,7 @@ class SuggestedPostPaid(Object):
                     suggested_post_message = await client.get_messages(
                         chat_id=chat_id, message_ids=suggested_post_message_id
                     )
-                except MessageIdsEmpty:
+                except utils.UNREADABLE_REPLY:
                     pass
 
         if isinstance(action.price, raw.types.StarsTonAmount):

@@ -22,7 +22,6 @@ from __future__ import annotations as _annotations
 
 import pyrogram
 from pyrogram import enums, raw, types, utils
-from pyrogram.errors import MessageIdsEmpty
 
 from ..object import Object
 
@@ -79,7 +78,7 @@ class SuggestedPostRefunded(Object):
                     suggested_post_message = await client.get_messages(
                         chat_id=chat_id, message_ids=suggested_post_message_id
                     )
-                except MessageIdsEmpty:
+                except utils.UNREADABLE_REPLY:
                     pass
 
         if not message.reply_to:

@@ -41,7 +41,13 @@ from .gifts import get_input_stargift
 from .inline import pack_inline_message_id, unpack_inline_message_id
 from .integers import normalize_int64
 from .json_values import jsonvalue_to_obj, obj_to_jsonvalue
-from .messages import get_reply_to, parse_deleted_messages, parse_edited_message, parse_messages
+from .messages import (
+    UNREADABLE_REPLY,
+    get_reply_to,
+    parse_deleted_messages,
+    parse_edited_message,
+    parse_messages,
+)
 from .parsing import require_parsed
 from .peers import (
     MAX_CHANNEL_ID,
@@ -77,6 +83,7 @@ __all__ = [
     "PEERS_WITH_A_CHANNEL_ID",
     "PEERS_WITH_A_CHAT_ID",
     "PEERS_WITH_A_USER_ID",
+    "UNREADABLE_REPLY",
     "ZERO_CHANNEL_ID",
     "ZERO_SECRET_CHAT_ID",
     "ainput",

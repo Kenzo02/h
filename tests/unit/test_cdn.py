@@ -72,7 +72,20 @@ class Network:
 
     get_file = Client.get_file
 
-    def __init__(self, payload, *, direct=0, hashes_at_once=8, reuploads=0, lost_at=None, back_home=False, change=None):
+    def __init__(
+        self,
+        payload,
+        *,
+        direct=0,
+        hashes_at_once=8,
+        reuploads=0,
+        lost_at=None,
+        back_home=False,
+        change=None,
+        ends_at=None,
+        ends_for=1,
+        first_connection_dies=False,
+    ):
         self.payload = payload
         self.direct = direct  # DC 2 sends this many parts by itself.
         self.hashes_at_once = hashes_at_once
@@ -80,6 +93,9 @@ class Network:
         self.lost_at = lost_at  # The CDN DC refuses the first token from this offset on.
         self.back_home = back_home  # Then DC 2 sends the file by itself.
         self.change = change
+        self.ends_at = ends_at  # The CDN DC has the file only up to here, and says so as if that were its end,
+        self.ends_for = ends_for  # to so many tokens.
+        self.first_connection_dies = first_connection_dies  # After it has sent the first part.
         self.tokens = 0
         self.own_connections = 0
         self.opened = []
@@ -91,6 +107,8 @@ class Network:
         assert temporary or not is_cdn
         session = AsyncMock()
         session.invoke.side_effect = self.cdn_dc if is_cdn else self.own_dc
+        if self.first_connection_dies and not is_cdn and not self.own_connections:
+            session.invoke.side_effect = self.dying_connection
         self.opened += [session] * is_cdn
         self.own_connections += not is_cdn
         await asyncio.sleep(0)
@@ -102,6 +120,11 @@ class Network:
             raw.types.FileHash(offset=at, limit=HASHED, hash=sha256(self.payload[at : at + HASHED]).digest())
             for at in starts
         ]
+
+    async def dying_connection(self, query, *, sleep_threshold=0):
+        if getattr(query, "offset", None) != 0:
+            raise ConnectionError("this connection is gone")
+        return await self.own_dc(query)
 
     async def own_dc(self, query, *, sleep_threshold=0):
         if isinstance(query, raw.functions.upload.ReuploadCdnFile):
@@ -122,7 +145,8 @@ class Network:
             return raw.types.upload.CdnFileReuploadNeeded(request_token=b"request")
         if self.lost_at is not None and query.offset >= self.lost_at and query.file_token == b"1":
             raise FileTokenInvalid
-        part = self.payload[query.offset : query.offset + query.limit]
+        there = self.payload[: self.ends_at] if int(query.file_token) <= self.ends_for else self.payload
+        part = there[query.offset : query.offset + query.limit]
         if not part:
             return raw.types.upload.CdnFile(bytes=b"")
         encrypted = aes.ctr256_encrypt(part, KEY, bytearray(IV[:-4] + (query.offset // 16).to_bytes(4, "big")))
@@ -166,12 +190,21 @@ async def test_a_file_from_a_cdn_dc_arrives_whole(conditions, size, size_known) 
     assert not network.get_file_semaphore.locked()
 
 
-@pytest.mark.parametrize(("direct", "own_connections"), [(0, 1), (1, 4)])
+@pytest.mark.parametrize("ends_at", [0, HASHED, HASHED + 1, MIB, 3 * MIB])
+async def test_a_file_that_ends_too_early_on_the_cdn_dc_is_asked_for_again(ends_at) -> None:
+    network = Network(content(3 * MIB + 1), ends_at=ends_at)
+
+    assert await network.download() == network.payload
+
+
+@pytest.mark.parametrize(
+    ("direct", "own_connections", "first_connection_dies"), [(0, 1, False), (1, 4, False), (1, 4, True)]
+)
 async def test_a_big_file_opens_more_connections_only_to_the_dc_that_sends_it(
-    monkeypatch, direct, own_connections
+    monkeypatch, direct, own_connections, first_connection_dies
 ) -> None:
     monkeypatch.setattr("pyrogram.client.BIG_FILE_DOWNLOAD_MULTI_SESSION_MIN_BYTES", 2 * MIB)
-    network = Network(content(4 * MIB + 7), direct=direct)
+    network = Network(content(4 * MIB + 7), direct=direct, first_connection_dies=first_connection_dies)
     network.big_file_download_sessions = 4
 
     assert await network.download() == network.payload
@@ -184,6 +217,7 @@ async def test_a_big_file_opens_more_connections_only_to_the_dc_that_sends_it(
         pytest.param({"change": MIB + HASHED + 5}, CDNFileHashMismatch, id="a-changed-byte"),
         pytest.param({"hashes_at_once": 0}, CDNFileHashMismatch, id="no-hash-to-compare-with"),
         pytest.param({"reuploads": 1000}, VolumeLocNotFound, id="the-cdn-dc-never-has-it"),
+        pytest.param({"ends_at": MIB, "ends_for": 1000}, VolumeLocNotFound, id="the-cdn-dc-never-has-all-of-it"),
     ],
 )
 async def test_a_part_that_cannot_be_trusted_or_had_ends_the_download(conditions, error) -> None:

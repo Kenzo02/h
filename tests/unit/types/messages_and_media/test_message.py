@@ -26,6 +26,14 @@ import pytest
 
 import pyrogram
 from pyrogram import enums, raw, types
+from pyrogram.errors import (
+    ChannelInvalid,
+    ChannelPrivate,
+    FloodWait,
+    MessageIdsEmpty,
+    PeerIdInvalid,
+    RPCError,
+)
 from pyrogram.types.messages_and_media.message import Str
 
 if TYPE_CHECKING:
@@ -377,8 +385,7 @@ async def test_a_reply_to_another_chat_is_fetched_from_that_chat(
     assert parsed.reply_to_message.id == 5
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
+_ABOUT_A_SUGGESTED_POST = pytest.mark.parametrize(
     ("action", "service"),
     [
         pytest.param(
@@ -413,6 +420,10 @@ async def test_a_reply_to_another_chat_is_fetched_from_that_chat(
         ),
     ],
 )
+
+
+@pytest.mark.asyncio
+@_ABOUT_A_SUGGESTED_POST
 async def test_a_suggested_post_without_a_message_id_fetches_nothing(
     scripted_client: pyrogram.Client,
     telegram: TelegramDouble,
@@ -438,3 +449,50 @@ async def test_a_suggested_post_without_a_message_id_fetches_nothing(
 
     assert parsed.service == service
     assert telegram.queries == []
+
+
+@pytest.mark.asyncio
+@_ABOUT_A_SUGGESTED_POST
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(ChannelPrivate(), id="channel-private"),
+        pytest.param(ChannelInvalid(), id="channel-invalid"),
+        pytest.param(MessageIdsEmpty(), id="message-ids-empty"),
+        pytest.param(PeerIdInvalid(), id="peer-id-invalid"),
+        pytest.param(FloodWait(7), id="flood-wait"),
+    ],
+)
+async def test_a_suggested_post_that_cannot_be_read_costs_the_event_only_that_post(
+    scripted_client: pyrogram.Client,
+    telegram: TelegramDouble,
+    action: raw.base.MessageAction,
+    service: enums.MessageServiceType,
+    error: RPCError,
+) -> None:
+    telegram.answer = error
+    message = raw.types.MessageService(
+        id=10,
+        peer_id=raw.types.PeerUser(user_id=USER_ID),
+        date=DATE,
+        action=action,
+        reply_to=raw.types.MessageReplyHeader(reply_to_msg_id=5),
+    )
+    parsing = types.Message._parse(
+        scripted_client,
+        message,
+        users={USER_ID: _REPLY_SENDER},
+        chats={},
+    )
+
+    if isinstance(error, FloodWait):
+        with pytest.raises(FloodWait):
+            await parsing
+
+        return
+
+    parsed = await parsing
+
+    assert (parsed.id, parsed.service) == (10, service)
+    event = getattr(parsed, service.value)
+    assert (event.suggested_post_message_id, event.suggested_post_message) == (5, None)

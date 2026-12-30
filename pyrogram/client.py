@@ -1734,7 +1734,7 @@ class Client(Methods):
 
             try:
                 session = await self.get_session(dc_id, is_media=True)
-                cdn = CdnFile(self, session)
+                cdn = CdnFile(self, file_size)
 
                 async def fetch_part(
                     part_offset: int,
@@ -1746,10 +1746,10 @@ class Client(Methods):
                     query = raw.functions.upload.GetFile(
                         location=location, offset=part_offset, limit=chunk_size
                     )
-                    ask = functools.partial(target_session.invoke, query, sleep_threshold=30)
+                    ask = functools.partial(target_session.invoke, sleep_threshold=30)
                     if fast_failover and isinstance(target_session, Session):
                         ask = functools.partial(ask, retries=2)
-                    return await cdn.fetch(ask, part_offset, chunk_size)
+                    return await cdn.fetch(ask, query)
 
                 r = await fetch_part(offset_bytes)
 

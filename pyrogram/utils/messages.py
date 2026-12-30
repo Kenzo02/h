@@ -33,7 +33,7 @@ log = logging.getLogger(__name__)
 
 # A reply the user cannot read leaves only its own message without it,
 #  as `Message._parse` does for a single message.
-_UNREADABLE_REPLY = (ChannelPrivate, ChannelInvalid, MessageIdsEmpty, PeerIdInvalid)
+UNREADABLE_REPLY = (ChannelPrivate, ChannelInvalid, MessageIdsEmpty, PeerIdInvalid)
 
 
 async def _fetch_reply(
@@ -53,7 +53,7 @@ async def _fetch_reply(
             message_ids=reply_header.reply_to_msg_id,
             replies=replies - 1,
         )
-    except _UNREADABLE_REPLY as e:
+    except UNREADABLE_REPLY as e:
         log.debug(
             "Reply %s in chat %s not fetched: %s",
             reply_header.reply_to_msg_id,
@@ -86,7 +86,7 @@ async def _fetch_replies(
                 reply=True,
                 replies=replies - 1,
             )
-        except _UNREADABLE_REPLY as e:
+        except UNREADABLE_REPLY as e:
             log.debug("Replies in chat %s not fetched: %s", chat_id, e)
 
             return {}

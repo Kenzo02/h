@@ -24,7 +24,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import logging
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pyrogram import raw
 from pyrogram.crypto import aes
@@ -39,7 +39,11 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
     import pyrogram
+    from pyrogram.raw.core import TLObject
     from pyrogram.session import Session
+
+    # Sends a request to the file's own DC, over a connection that is known to work.
+    Ask = Callable[[TLObject], Awaitable[Any]]
 
 log = logging.getLogger(__name__)
 
@@ -54,23 +58,21 @@ class CdnFile:
     with a hash that comes from the file's own DC.
     """
 
-    def __init__(self, client: pyrogram.Client, file_session: Session) -> None:
+    def __init__(self, client: pyrogram.Client, file_size: int) -> None:
         self._client = client
-        self._file_session = file_session
+        self._file_size = file_size  # 0 when nobody has told it.
         self._redirect: raw.types.upload.FileCdnRedirect | None = None
         self._hashes: dict[int, raw.types.FileHash] = {}
         self._opening = asyncio.Lock()
         self.sessions: dict[int, Session] = {}
 
-    async def fetch(
-        self, ask: Callable[[], Awaitable[raw.base.upload.File]], offset: int, limit: int
-    ) -> raw.types.upload.File:
+    async def fetch(self, ask: Ask, query: raw.functions.upload.GetFile) -> raw.types.upload.File:
         """Return one part of the file, whether `ask` brings it or a redirect to a CDN DC."""
         for tries_left in reversed(range(MAX_TRIES)):
             redirect = self._redirect
 
             if redirect is None:
-                redirect = await ask()
+                redirect = await ask(query)
 
                 if not isinstance(redirect, raw.types.upload.FileCdnRedirect):
                     return redirect
@@ -79,14 +81,14 @@ class CdnFile:
                 self._keep(redirect.file_hashes)
 
             try:
-                part = await self._read(redirect, offset, limit)
+                part = await self._read(ask, redirect, query.offset, query.limit)
             except (FileTokenInvalid, RequestTokenInvalid, VolumeLocNotFound) as error:
                 # The token expired or the CDN DC lost the file. Neither is the end of the file.
                 #  https://core.telegram.org/cdn#possible-errors-and-their-meanings
                 log.warning(
                     "CDN read failed dc=%s offset=%s error=%s action=%s",
                     redirect.dc_id,
-                    offset,
+                    query.offset,
                     type(error).__name__,
                     "ask_file_dc_again" if tries_left else "fail",
                 )
@@ -123,7 +125,7 @@ class CdnFile:
             return self.sessions[dc_id]
 
     async def _read(
-        self, redirect: raw.types.upload.FileCdnRedirect, offset: int, limit: int
+        self, ask: Ask, redirect: raw.types.upload.FileCdnRedirect, offset: int, limit: int
     ) -> bytes:
         session = await self._open(redirect.dc_id)
 
@@ -139,15 +141,17 @@ class CdnFile:
                 break
 
             self._keep(
-                await self._file_session.invoke(
+                await ask(
                     raw.functions.upload.ReuploadCdnFile(
                         file_token=redirect.file_token, request_token=answer.request_token
-                    ),
-                    sleep_threshold=30,
+                    )
                 )
             )
         else:
             raise VolumeLocNotFound
+
+        if len(answer.bytes) < min(limit, self._file_size - offset):
+            raise VolumeLocNotFound  # The file goes on: the CDN DC does not have all of it.
 
         if not answer.bytes:  # The end of a file whose last part was a full one.
             return b""
@@ -160,12 +164,12 @@ class CdnFile:
             redirect.encryption_key,
             bytearray(redirect.encryption_iv[:-4] + (offset // 16).to_bytes(4, "big")),
         )
-        await self._check(redirect, offset, part)
+        await self._check(ask, redirect, offset, part)
 
         return part
 
     async def _check(
-        self, redirect: raw.types.upload.FileCdnRedirect, offset: int, part: bytes
+        self, ask: Ask, redirect: raw.types.upload.FileCdnRedirect, offset: int, part: bytes
     ) -> None:
         # https://core.telegram.org/cdn#verifying-files
         done = 0
@@ -173,11 +177,10 @@ class CdnFile:
         while done < len(part):
             if offset + done not in self._hashes:
                 self._keep(
-                    await self._file_session.invoke(
+                    await ask(
                         raw.functions.upload.GetCdnFileHashes(
                             file_token=redirect.file_token, offset=offset + done
-                        ),
-                        sleep_threshold=30,
+                        )
                     )
                 )
 
